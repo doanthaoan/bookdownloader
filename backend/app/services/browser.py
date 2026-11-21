@@ -217,3 +217,29 @@ def inject_site_cookies(driver, cookies: dict = None):
                 driver.add_cookie({'name': name, 'value': value, 'domain': domain})
             except Exception as e:
                 print(f"⚠️ Could not add cookie {name}: {e}")
+
+
+def is_logged_in(driver) -> bool:
+    """Check whether the browser is logged in to the BOOK site.
+
+    Loads the home page and looks for the login link (setting
+    `login_trigger_selector`, default `a[data-action="login"]` = "Đăng nhập").
+    The site renders that link server-side for guests only, so it is in the
+    DOM as soon as the HTML is parsed (works with the 'eager' page loads).
+
+    Args:
+        driver: a live WebDriver.
+
+    Returns:
+        True if no login link is on the page (logged in), False otherwise.
+
+    Side effects: one page load of the home page; one DB read.
+    """
+    # Imported here (not at module top) like config.get_cookies does, so this
+    # module does not import the database on load.
+    from selenium.webdriver.common.by import By
+    from app.database import get_database
+    selector = get_database().get_setting('login_trigger_selector') or 'a[data-action="login"]'
+    load_page(driver, TRUYENWIKI['book_domain'])
+    # find_elements (plural) returns [] instead of raising when nothing matches.
+    return not driver.find_elements(By.CSS_SELECTOR, selector)

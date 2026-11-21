@@ -16,6 +16,8 @@ How a download works (big picture):
    When the site answers "Đã hết lượt truy cập" (access limit reached), the
    chapter is NOT marked failed: the job switches to the next identity
    (guest → primary account → extra accounts) and retries the same chapter.
+   An account is logged in fresh with its saved username/password in this
+   same Chrome (login.login_with_password); one whose login fails is skipped.
    When every identity is used up it stops ('paused') or waits and starts
    over, depending on the `access_limit_action` setting.
 4. At the end the book status is updated. No DOCX is written here: the user
@@ -42,8 +44,9 @@ from selenium.webdriver.support.ui import WebDriverWait
 from app.config import (COOKIE_KEYS, STATIC_COOKIES, TRUYENWIKI, get_cookies,
                         logs_dir)
 from app.database import get_database
-from app.services.browser import inject_site_cookies, load_page, make_driver
+from app.services.browser import inject_site_cookies, is_logged_in, load_page, make_driver
 from app.services.docx_exporter import collapse_blank_lines, drop_repeated_title
+from app.services.login import login_with_password
 from app.services.text_cleaner import TextCleaner
 
 # colorama: makes the Fore.* colour codes work in the Windows console.
@@ -323,41 +326,83 @@ class TruyenWikiDownloader:
         """List the access identities in fallback order: guest, primary, extras.
 
         Returns:
-            list of dicts {'label', 'session_type', 'cookies'}; cookies is None
-            for guest, else the {name: value} dict to inject.
+            list of dicts {'label', 'session_type', 'cookies', 'username', 'password'}.
+            Guest has cookies=None and no credentials. An account with a saved
+            username+password is logged in with them (login_with_password);
+            its saved cookies are only a fallback for accounts with no password.
 
-        An account without login cookies (never logged in) is skipped.
+        An account with neither a password nor login cookies is skipped.
         """
         identities = [{'label': 'guest', 'session_type': 'non_session', 'cookies': None}]
         # get_cookies() always contains STATIC_COOKIES, so look for a real login cookie.
         primary = get_cookies()
-        if any(primary.get(k) for k in COOKIE_KEYS):
-            identities.append({'label': 'primary account', 'session_type': 'session', 'cookies': primary})
+        user = self.db.get_setting('account_username')
+        pw = self.db.get_setting('account_password')
+        if (user and pw) or any(primary.get(k) for k in COOKIE_KEYS):
+            identities.append({'label': user or 'primary account', 'session_type': 'session',
+                               'cookies': primary, 'username': user, 'password': pw})
         for acc in self.db.get_site_accounts():
             cookies = json.loads(acc['cookies'] or '{}')
-            if cookies:
+            if (acc['username'] and acc['password']) or cookies:
                 # `{**a, **b}` merges two dicts; b (static cookies) wins on duplicates,
                 # matching get_cookies().
                 identities.append({'label': acc['username'], 'session_type': 'session',
-                                   'cookies': {**cookies, **STATIC_COOKIES}})
+                                   'cookies': {**cookies, **STATIC_COOKIES},
+                                   'username': acc['username'], 'password': acc['password']})
         return identities
 
-    def _use_identity(self, idx: int):
+    def _use_identity(self, idx: int) -> bool:
         """Switch the browser to identity number `idx` (no Chrome restart).
 
-        Side effects: deletes the browser's cookies for the current site, then
-        (for an account) loads the home page and injects that account's cookies.
+        Returns:
+            True if the identity is usable: guest, or an account that really
+            got logged in. False if the login failed (wrong password, or dead
+            cookies for an account without a password) — the caller skips it.
+
+        Side effects: clears the browser's cookies (logs the previous account
+        out), then for an account either runs the full password login in THIS
+        browser, or injects its saved cookies and checks them.
         """
         ident = self._identities[idx]
         self._identity_idx = idx
         self.session_type = ident['session_type']
-        try:
-            self.driver.delete_all_cookies()
-        except Exception:  # fresh browser on a blank page: nothing to delete
-            pass
-        if ident['cookies']:
+        label = f"{ident['label']} ({idx + 1}/{len(self._identities)})"
+        if not ident['cookies']:  # guest
+            # Clears every domain (forum included), unlike driver.delete_all_cookies().
+            self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
+            print(f"{Fore.CYAN}Access identity: {label}")
+            return True
+
+        print(f"{Fore.CYAN}Access identity: {label} — logging in...")
+        if ident.get('password'):
+            # Fresh login with the saved credentials: saved cookies expire,
+            # the password does not. login_with_password clears cookies first.
+            ok, message = login_with_password(self.driver, ident['username'], ident['password'])
+        else:
+            self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
             inject_site_cookies(self.driver, ident['cookies'])
-        print(f"{Fore.CYAN}Access identity: {ident['label']} ({idx + 1}/{len(self._identities)})")
+            ok = is_logged_in(self.driver)
+            message = "Logged in." if ok else "Saved cookies expired — log it in again in Settings."
+        # Without this check, a not-logged-in account browses as a guest, hits
+        # the guest limit on its first chapter and is wrongly reported as "limited".
+        if not ok:
+            print(f"{Fore.RED}Access identity: {label} NOT logged in: {message} Skipping.")
+            self.log_event(self.failure_log, f"NOT LOGGED IN ({ident['label']}): {message}")
+            return False
+        print(f"{Fore.CYAN}Access identity: {label} — logged in")
+        return True
+
+    def _next_identity(self) -> bool:
+        """Move to the next identity that is really logged in.
+
+        Returns:
+            True if one was found (now active), False if none is left.
+        """
+        # range(a, b) = a, a+1, ..., b-1: every identity after the current one.
+        for idx in range(self._identity_idx + 1, len(self._identities)):
+            if self._use_identity(idx):
+                return True
+        return False
 
     def _wait_for_limit_reset(self) -> bool:
         """Called when every identity is limited. Wait if the settings say so.
@@ -547,8 +592,7 @@ class TruyenWikiDownloader:
                     self.log_event(self.failure_log,
                                    f"{log_tag}{chapter['chapter_url']} | ACCESS LIMIT ({label})")
                     print(f"{Fore.YELLOW}Access limit reached for {label}.")
-                    if self._identity_idx + 1 < len(self._identities):
-                        self._use_identity(self._identity_idx + 1)
+                    if self._next_identity():
                         continue
                     if self._wait_for_limit_reset():
                         self._use_identity(0)
