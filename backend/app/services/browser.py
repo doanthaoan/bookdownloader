@@ -231,7 +231,10 @@ def is_logged_in(driver) -> bool:
         driver: a live WebDriver.
 
     Returns:
-        True if no login link is on the page (logged in), False otherwise.
+        True if the site's page really loaded (its `<nav>` header is there)
+        AND it has no login link. False otherwise — a Chrome error page, a
+        Cloudflare challenge or a half-loaded page also has no login link, so
+        without the `<nav>` check those would count as "logged in".
 
     Side effects: one page load of the home page; one DB read.
     """
@@ -241,5 +244,7 @@ def is_logged_in(driver) -> bool:
     from app.database import get_database
     selector = get_database().get_setting('login_trigger_selector') or 'a[data-action="login"]'
     load_page(driver, TRUYENWIKI['book_domain'])
-    # find_elements (plural) returns [] instead of raising when nothing matches.
-    return not driver.find_elements(By.CSS_SELECTOR, selector)
+    # find_elements (plural) returns [] instead of raising when nothing matches;
+    # a non-empty list is truthy, so `bool(...)` = "found at least one".
+    loaded = bool(driver.find_elements(By.TAG_NAME, 'nav'))
+    return loaded and not driver.find_elements(By.CSS_SELECTOR, selector)

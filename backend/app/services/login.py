@@ -46,7 +46,15 @@ STEP_TIMEOUT = 20  # seconds to wait for each page change of the login round tri
 
 
 def _on_book_site(driver) -> bool:
-    """True when the browser is on the book site (any page, incl. /auth/dth/callback)."""
+    """Wait condition: is the browser on the book site?
+
+    Args:
+        driver: a live WebDriver.
+
+    Returns:
+        True for any book-site page, including /auth/dth/callback. Compares
+        host names only (urlparse(...).hostname), so the path does not matter.
+    """
     return urlparse(driver.current_url).hostname == urlparse(TRUYENWIKI['book_domain']).hostname
 
 
@@ -82,8 +90,12 @@ def login_with_password(driver, username: str, password: str) -> tuple:
     driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
 
     # 1. Start the round trip → lands on the forum's login form.
+    #    Page.navigate returns before the page changes, so first wait until we
+    #    are on the forum's /login page; otherwise the field search could match
+    #    an input on the page that was open before (e.g. a wikicv chapter).
     _open_login_handoff(driver)
     try:
+        wait.until(lambda d: '/login' in d.current_url)
         user_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, USER_FIELD)))
     except TimeoutException:
         return False, f"Login form did not appear (stuck on {driver.current_url})."
@@ -124,7 +136,16 @@ def login_with_password(driver, username: str, password: str) -> tuple:
 
 
 def _wait(driver, condition, timeout: int = STEP_TIMEOUT) -> bool:
-    """WebDriverWait that returns True/False instead of raising TimeoutException."""
+    """WebDriverWait that returns True/False instead of raising TimeoutException.
+
+    Args:
+        driver: a live WebDriver.
+        condition: function(driver) -> truthy when done (polled every 0.5 s).
+        timeout: seconds before giving up.
+
+    Returns:
+        True if the condition became truthy in time, else False.
+    """
     try:
         WebDriverWait(driver, timeout).until(condition)
         return True
@@ -141,7 +162,12 @@ class AutoLogin:
     """
 
     def __init__(self, account_id: int = None):
-        """Store the DB handle and target account. No browser is started yet."""
+        """Store the DB handle and target account. No browser is started yet.
+
+        Args:
+            account_id: id of an extra `site_accounts` row to save the cookies
+                to. None = the primary account (`cookie_<name>` settings).
+        """
         self.db = get_database()
         self.account_id = account_id
 
@@ -166,27 +192,38 @@ class AutoLogin:
             dict: {"success": bool, "message": str}. Errors are caught and
             returned as success=False rather than raised.
 
-        Side effects: starts (and always quits) a headless Chrome; for the
-        primary account saves account_username/password; saves cookies.
+        Args:
+            username: account username / email.
+            password: account password.
+
+        Side effects: starts (and always quits) a headless Chrome. Only after
+        a successful login: for the primary account saves
+        account_username/password, then saves the cookies. A failed login
+        (e.g. a typo) writes nothing, so the working credentials are kept.
         """
         # harden=False: no ad blocking / eager loads — login pages may need them.
         driver = make_driver(headless=True, harden=False)
         try:
-            # TODO: account_password is stored in plaintext in the settings
-            # table; encrypt it or stop storing it (PLAN.md Phase 3).
-            if self.account_id is None:
-                self.db.update_setting("account_username", username)
-                self.db.update_setting("account_password", password)
-
             ok, message = login_with_password(driver, username, password)
             print(f"Login: {message}")
             if not ok:
-                return {"success": False, "message": f"Login failed: {message} No cookies saved."}
+                return {"success": False, "message": f"Login failed: {message} Nothing saved."}
 
             # is_logged_in() left the browser on the book site's home page, so
             # get_cookies() returns the book site's cookies (incl. its express.sid).
             cookies = {c['name']: c['value'] for c in driver.get_cookies()
                        if c['name'] in COOKIE_KEYS}
+            # Empty = the site renamed its session cookie: saving {} would wipe
+            # the account's old cookies, so report it instead.
+            if not cookies:
+                return {"success": False,
+                        "message": "Logged in, but none of the known cookies (COOKIE_KEYS) were set. Nothing saved."}
+
+            # TODO: account_password is stored in plaintext in the settings
+            # table; encrypt it or stop storing it (PLAN.md Phase 3).
+            if self.account_id is None:
+                self.db.update_setting("account_username", username)
+                self.db.update_setting("account_password", password)
             self._save_cookies(cookies)
             return {"success": True,
                     "message": f"Login successful. Saved {len(cookies)} cookies: {', '.join(cookies)}."}
@@ -198,5 +235,17 @@ class AutoLogin:
 
 
 def auto_login(username: str, password: str, account_id: int = None) -> dict:
-    """Convenience wrapper: AutoLogin(account_id).perform_login(username, password)."""
+    """Convenience wrapper used by the Settings API.
+
+    Args:
+        username: account username / email.
+        password: account password.
+        account_id: extra `site_accounts` row to save the cookies to;
+            None = primary account (`cookie_<name>` settings).
+
+    Returns:
+        dict: {"success": bool, "message": str} from AutoLogin.perform_login.
+
+    Side effects: see AutoLogin.perform_login (browser, network, DB writes).
+    """
     return AutoLogin(account_id).perform_login(username, password)

@@ -12,6 +12,19 @@ All notable changes to this project are documented here.
 
 ---
 
+## [1.10.0] — 2026-11-24
+
+### Changed
+
+- **Access-limit fallback logs in with the saved username/password.** When the guest limit is hit, the downloader logs the next account in inside its own Chrome (fresh login, not copied cookies); saved cookies are only a fallback. An account that cannot log in is skipped with the reason in the console + failure log, instead of being wrongly reported as "limited". Cancel is honoured between account logins.
+  - New `login.login_with_password()`: opens `<site>/auth/dth` via DevTools `Page.navigate` with a `Referer` (the site answers 500 without one), fills the forum form, waits for the `/auth/dth/callback` back on the site, then confirms on the home page.
+  - New `browser.is_logged_in()`: the page loaded (`<nav>`) and has no `a[data-action="login"]` link.
+
+### Fixed
+
+- **Settings auto-login reported success without logging in.** It saved the forum's `express.sid` and treated analytics cookies (`_ga`, …) as proof of login. It now uses the same login flow, saves the book site's cookies, and writes credentials/cookies only after a verified login (a typo no longer overwrites a working password).
+- The `login_url` / `login_domain` settings are no longer used (the flow starts from the site's own `/auth/dth`).
+
 ## [1.9.1] — 2026-11-08
 
 ### Fixed

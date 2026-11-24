@@ -361,45 +361,83 @@ class TruyenWikiDownloader:
 
         Side effects: clears the browser's cookies (logs the previous account
         out), then for an account either runs the full password login in THIS
-        browser, or injects its saved cookies and checks them.
+        browser, or injects its saved cookies and checks them. The active
+        identity (`_identity_idx`, `session_type`) changes only on success, so
+        progress/request logs never name an account that is not logged in.
         """
         ident = self._identities[idx]
-        self._identity_idx = idx
-        self.session_type = ident['session_type']
         label = f"{ident['label']} ({idx + 1}/{len(self._identities)})"
         if not ident['cookies']:  # guest
             # Clears every domain (forum included), unlike driver.delete_all_cookies().
             self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
+            self._identity_idx, self.session_type = idx, ident['session_type']
             print(f"{Fore.CYAN}Access identity: {label}")
             return True
 
         print(f"{Fore.CYAN}Access identity: {label} — logging in...")
-        if ident.get('password'):
-            # Fresh login with the saved credentials: saved cookies expire,
-            # the password does not. login_with_password clears cookies first.
-            ok, message = login_with_password(self.driver, ident['username'], ident['password'])
-        else:
-            self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
-            inject_site_cookies(self.driver, ident['cookies'])
-            ok = is_logged_in(self.driver)
-            message = "Logged in." if ok else "Saved cookies expired — log it in again in Settings."
+        # try/except: this runs inside `except AccessLimitError` in
+        # _process_batch, where a new exception would skip the sibling
+        # `except Exception` and kill the whole job (book stuck 'in_progress').
+        # A broken login just makes this account unusable.
+        try:
+            ok, message = self._login(ident)
+        except Exception as e:
+            ok, message = False, f"Login error: {e}"
         # Without this check, a not-logged-in account browses as a guest, hits
         # the guest limit on its first chapter and is wrongly reported as "limited".
         if not ok:
+            # Back to a clean guest browser: the half-done login may have left cookies.
+            self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
+            self._identity_idx, self.session_type = 0, 'non_session'
             print(f"{Fore.RED}Access identity: {label} NOT logged in: {message} Skipping.")
             self.log_event(self.failure_log, f"NOT LOGGED IN ({ident['label']}): {message}")
             return False
+        self._identity_idx, self.session_type = idx, ident['session_type']
         print(f"{Fore.CYAN}Access identity: {label} — logged in")
         return True
+
+    def _login(self, ident: dict) -> tuple:
+        """Log the browser in as account `ident`.
+
+        Tries the saved username/password first (saved cookies expire, the
+        password does not); if that fails or there is no password, falls back
+        to injecting the account's saved cookies (they may still be valid).
+
+        Returns:
+            (ok, message) like login.login_with_password.
+
+        Side effects: browser navigation and cookie changes.
+        """
+        message = "No saved password."
+        if ident.get('password'):
+            # login_with_password clears all cookies first.
+            ok, message = login_with_password(self.driver, ident['username'], ident['password'])
+            if ok:
+                return True, message
+        # Saved cookies hold a real login only if a known login cookie is set
+        # (STATIC_COOKIES are always merged in, so `cookies` is never empty).
+        if any(ident['cookies'].get(k) for k in COOKIE_KEYS):
+            self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
+            inject_site_cookies(self.driver, ident['cookies'])
+            if is_logged_in(self.driver):
+                return True, "Logged in with saved cookies."
+            message += " Saved cookies expired too."
+        return False, message
 
     def _next_identity(self) -> bool:
         """Move to the next identity that is really logged in.
 
         Returns:
-            True if one was found (now active), False if none is left.
+            True if one was found (now active), False if none is left or the
+            user cancelled (each login can take up to a minute, so Cancel is
+            checked before every attempt).
         """
         # range(a, b) = a, a+1, ..., b-1: every identity after the current one.
+        # Fixed when the loop starts, so a failed login resetting
+        # _identity_idx to guest does not restart the scan.
         for idx in range(self._identity_idx + 1, len(self._identities)):
+            if self._cancel_flag:
+                return False
             if self._use_identity(idx):
                 return True
         return False
