@@ -141,6 +141,31 @@ def check_final_status():
     assert status(task, False, False, 3, 0, done) == "cancelled"
 
 
+def check_api_disabled_after_fail_streak():
+    """After API_MAX_FAILS API failures in a row, translate() goes web-only."""
+    from app.services.translator import API_MAX_FAILS
+    # object.__new__ skips __init__ (no DB reads); stubs replace network + DB logging.
+    t = object.__new__(Translator)
+    t._api_fail_streak = 0
+    calls = []
+
+    def api_fail(chunk):
+        calls.append("api")
+        raise RuntimeError("timeout")
+
+    def web_ok(chunk):
+        calls.append("web")
+        return "vi"
+
+    t._api_call, t._web_call = api_fail, web_ok
+    t._log_translate_request = lambda *a, **k: None
+    for _ in range(API_MAX_FAILS + 2):
+        assert t.translate("中", method="api") == "vi"
+    # API tried only API_MAX_FAILS times, web answered every call.
+    assert calls.count("api") == API_MAX_FAILS, calls
+    assert calls.count("web") == API_MAX_FAILS + 2, calls
+
+
 def check_domain_normalizer():
     """Every way of typing the site domain gives the same URL + cookie domain."""
     from app.config import normalize_domain

@@ -75,6 +75,10 @@ CHAPTER_NO_RE = re.compile(r"^(?:\d+\.\s)?第\s*(\d+)\s*[章话]")
 # Split text into translation chunks at paragraph boundaries (avoids very long single requests).
 MAX_CHUNK_CHARS = 1200
 
+# API failures in a row before the API is skipped for the rest of a batch
+# (Translator.translate falls straight to the web method after that).
+API_MAX_FAILS = 3
+
 
 class CloudflareBlockedError(RuntimeError):
     """Raised when a translation request cannot pass the Cloudflare check after
@@ -370,6 +374,10 @@ class Translator:
         self.cookie_wait = float(self.db.get_setting("translate_cookie_wait") or 60)
         self.cookie_refresh_max = int(self.db.get_setting("translate_cookie_refresh_max") or 1)
         self._cookie_refresh_count = 0
+        # Consecutive API failures in this session (one Translator = one batch).
+        # After API_MAX_FAILS in a row the API is skipped for the rest of the
+        # batch, so we stop paying a 60s timeout / Cloudflare block per chunk.
+        self._api_fail_streak = 0
 
     def _load_cookies(self) -> dict:
         """Read the stored cookie dict (JSON in the translate_cookies setting).
@@ -396,6 +404,27 @@ class Translator:
         import json
         self.cookies = cookies
         self.db.update_setting("translate_cookies", json.dumps(cookies))
+
+    def _save_driver_session(self, driver):
+        """Save the browser's cookies AND its real User-Agent.
+
+        cf_clearance is bound to the UA of the browser that earned it. The API
+        call sends self.browser_ua, so it must be the Selenium Chrome's real UA.
+        Otherwise the API sends a stale UA (e.g. Chrome/151 while Chrome 158 is
+        installed) and gets a 403 even with a fresh cookie.
+
+        Args:
+            driver: the Selenium WebDriver currently on the translation site.
+
+        Side effects:
+            DB writes of the translate_cookies and translate_browser_ua settings.
+        """
+        self._save_cookies({c["name"]: c["value"] for c in driver.get_cookies()})
+        ua = driver.execute_script("return navigator.userAgent")
+        if ua and ua != self.browser_ua:
+            print(f"{Fore.CYAN}[cookie] API User-Agent updated to the browser's: {ua}")
+            self.browser_ua = ua
+            self.db.update_setting("translate_browser_ua", ua)
 
     # --- API method ---
 
@@ -602,12 +631,11 @@ class Translator:
         if loaded is None:
             # Page didn't finish loading, but we may still have captured a cookie.
             cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
-            if cookies.get("cf_clearance"):
-                loaded = cookies
-            else:
+            if not cookies.get("cf_clearance"):
                 print(f"{Fore.RED}[cookie] No page load / cf_clearance within {self.cookie_wait}s.")
                 return False
-        self._save_cookies(loaded)
+        # Saves cookies + the browser's UA (the cookie only works with that UA).
+        self._save_driver_session(driver)
         print(f"{Fore.GREEN}[cookie] Fresh cf_clearance captured and saved.")
         return True
 
@@ -716,9 +744,10 @@ class Translator:
                 while time.time() < deadline:
                     value = output_el.get_attribute("value") or ""
                     if value.strip():
-                        # Successful load also proves the current cookie works — refresh it
+                        # Successful load also proves the current cookie works — save
+                        # it with the matching UA so the next API call can reuse it.
                         try:
-                            self._save_cookies({c["name"]: c["value"] for c in driver.get_cookies()})
+                            self._save_driver_session(driver)
                         except Exception:
                             pass
                         return value.strip()
@@ -748,7 +777,9 @@ class Translator:
           method='api': try the API; on ANY error log it and retry that chunk
                         with the web method; if web also fails, re-raise.
           method='web': web only, no fallback.
-        The fallback is per chunk, so later chunks still try the API first.
+        The fallback is per chunk, so later chunks still try the API first,
+        until API_MAX_FAILS API failures in a row: then the API is skipped for
+        the rest of this Translator's batch (web only).
 
         Args:
             text: text to translate.
@@ -771,16 +802,22 @@ class Translator:
         results = []
         used = None
         for i, chunk in enumerate(chunks):
-            if method == "api":
+            # API disabled for this batch after too many failures in a row → web only.
+            if method == "api" and self._api_fail_streak < API_MAX_FAILS:
                 t0 = time.time()
                 try:
                     results.append(self._api_call(chunk))
                     used = "api"
+                    self._api_fail_streak = 0  # a success breaks the streak
                     self._log_translate_request("api", True, duration_ms=int((time.time() - t0) * 1000))
                 except Exception as e:
                     self._log_translate_request("api", False, error=str(e),
                                                 duration_ms=int((time.time() - t0) * 1000))
-                    print(f"{Fore.YELLOW}API translate failed, falling back to web: {e}")
+                    self._api_fail_streak += 1
+                    print(f"{Fore.YELLOW}API translate failed "
+                          f"({self._api_fail_streak}/{API_MAX_FAILS} in a row), falling back to web: {e}")
+                    if self._api_fail_streak >= API_MAX_FAILS:
+                        print(f"{Fore.YELLOW}[api] Disabled for the rest of this batch; using web only.")
                     t0 = time.time()
                     try:
                         results.append(self._web_call(chunk))

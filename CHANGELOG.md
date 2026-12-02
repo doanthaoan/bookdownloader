@@ -19,6 +19,11 @@ All notable changes to this project are documented here.
 - **Translate a chapter range.** Translated books get From/To boxes + a "Translate Range" button (To blank = up to the last chapter). Only pending chapters inside the range are translated; the Max box still applies. If pending chapters outside the range remain, the book ends `paused`.
   - `POST /api/translate/books/{id}/run` accepts `start_order` / `end_order` (inclusive, by chapter order), like `/redownload`.
 
+### Fixed
+
+- **Translate API was rejected even with a fresh cookie.** `cf_clearance` is bound to the User-Agent of the browser that earned it, but the API sent the stale `translate_browser_ua` (Chrome/151 while Chrome 158 is installed). Whenever cookies are saved from Selenium Chrome (cookie refresh or a successful web translation), its real `navigator.userAgent` is now saved to `translate_browser_ua` too.
+- **API is skipped after 3 failures in a row** for the rest of the batch (web only), instead of waiting through a 60s timeout / Cloudflare block on every chunk.
+
 ## [1.10.0] — 2026-11-24
 
 ### Changed
