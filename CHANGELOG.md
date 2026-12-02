@@ -12,6 +12,13 @@ All notable changes to this project are documented here.
 
 ---
 
+## [1.11.0] — 2026-12-02
+
+### Added
+
+- **Translate a chapter range.** Translated books get From/To boxes + a "Translate Range" button (To blank = up to the last chapter). Only pending chapters inside the range are translated; the Max box still applies. If pending chapters outside the range remain, the book ends `paused`.
+  - `POST /api/translate/books/{id}/run` accepts `start_order` / `end_order` (inclusive, by chapter order), like `/redownload`.
+
 ## [1.10.0] — 2026-11-24
 
 ### Changed

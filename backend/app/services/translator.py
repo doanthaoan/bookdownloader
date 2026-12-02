@@ -1078,7 +1078,8 @@ class Translator:
         return book, task
 
     def translate_book(self, book_id: int, method: str = "api", run_async: bool = True,
-                       max_chapters: int = None):
+                       max_chapters: int = None, start_order: int = None,
+                       end_order: int = None):
         """Translate PENDING chapters and store the translations in the DB.
 
         Mirrors downloader.run(): only 'pending' chapters are processed and the
@@ -1089,6 +1090,8 @@ class Translator:
             method: 'api' (fast, needs Cloudflare cookie) or 'web' (Selenium).
             run_async: run in a background thread (the API always uses True).
             max_chapters: limit for this session; if more remain → 'paused'.
+            start_order / end_order: optional inclusive chapter_order range
+                (e.g. 135..None skips chapters 1-134); see _run_book_job.
 
         Returns:
             dict: {"message": ...} from _start_job.
@@ -1101,6 +1104,7 @@ class Translator:
         book, task = self._new_task(book_id, method)
         task.set(message=f"Starting translation of {book['title']}")
         return self._start_job(task, self._run_book_job, book, method, False, max_chapters,
+                               start_order, end_order,
                                run_async=run_async,
                                started_msg=f"Translation started for {book['title']}")
 
@@ -1127,7 +1131,8 @@ class Translator:
                                started_msg=f"Re-translation started for {book['title']}")
 
     def _run_book_job(self, task: TranslateTask, book: dict, method: str,
-                      retranslate: bool = False, max_chapters: int = None):
+                      retranslate: bool = False, max_chapters: int = None,
+                      start_order: int = None, end_order: int = None):
         """Body of translate_book AND retranslate_book (runs inside _start_job's
         guarded wrapper). The two modes differ only in a few settings:
 
@@ -1143,6 +1148,9 @@ class Translator:
             method: 'api' or 'web'.
             retranslate: False = translate mode, True = retranslate mode.
             max_chapters: optional session limit (translate mode only).
+            start_order / end_order: optional inclusive chapter_order range;
+                only picked chapters inside it are processed (None = open end).
+                In translate mode, skipped pending chapters leave the book 'paused'.
 
         Raises:
             Exception: re-raised from _translate_run after marking the book failed.
@@ -1157,10 +1165,25 @@ class Translator:
         all_chapters = self.db.get_chapters_by_book(book_id)
         chapters_to_process = [c for c in all_chapters if c["download_status"] == pick_status]
 
+        # Optional From..To range (inclusive, by chapter_order), same idea as
+        # downloader.run_redownload. `ranged` = some picked chapters were left
+        # out, so the book ends 'paused' (like the max_chapters limit) instead
+        # of 'completed'.
+        ranged = False
+        if start_order is not None or end_order is not None:
+            lo = start_order or 0
+            hi = end_order or 10**9  # 10**9 = "no upper bound"
+            in_range = [c for c in chapters_to_process if lo <= c["chapter_order"] <= hi]
+            ranged = len(in_range) < len(chapters_to_process)
+            chapters_to_process = in_range
+
         if not chapters_to_process:
             # Nothing to do. The status is not touched, so the book doesn't get
             # stuck in 'in_progress'.
-            msg = "No failed chapters to re-translate." if retranslate else "All chapters already translated."
+            if start_order is not None or end_order is not None:
+                msg = f"No {pick_status} chapters in range {start_order or 1}-{end_order or 'last'}."
+            else:
+                msg = "No failed chapters to re-translate." if retranslate else "All chapters already translated."
             print(f"{Fore.GREEN}{msg} ('{book['title']}')")
             task.set(message=msg)
             return
@@ -1172,6 +1195,8 @@ class Translator:
         if limited:
             chapters_to_process = chapters_to_process[:max_chapters]
             print(f"🔢 Session limited to {max_chapters} chapters.")
+        # A range that skipped pending chapters also counts as a session limit.
+        limited = limited or (ranged and not retranslate)
 
         self.db.update_book_status(book_id, "in_progress", total_chapters=book.get("total_chapters"))
         try:
@@ -1230,13 +1255,15 @@ class Translator:
 
 
 def translate_book(book_id: int, method: str = "api", run_async: bool = True,
-                   max_chapters: int = None):
+                   max_chapters: int = None, start_order: int = None,
+                   end_order: int = None):
     """Module-level helper so the API router doesn't need to instantiate.
 
     See Translator.translate_book for args, return value and exceptions.
     """
     return Translator().translate_book(book_id, method=method, run_async=run_async,
-                                       max_chapters=max_chapters)
+                                       max_chapters=max_chapters,
+                                       start_order=start_order, end_order=end_order)
 
 
 def retranslate_book(book_id: int, method: str = "api", run_async: bool = True):

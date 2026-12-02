@@ -456,12 +456,15 @@ def copy_corrections(book_id: int, req: CopyCorrectionsRequest):
 # returns immediately, so the job is registered before this response is sent.
 
 @router.post("/books/{book_id}/run")
-def run_translation(book_id: int, method: str = "api", max_chapters: int = None):
+def run_translation(book_id: int, method: str = "api", max_chapters: int = None,
+                    start_order: int = None, end_order: int = None):
     """Start translating pending chapters of a book in the background.
     Mirrors the downloader: only 'pending' chapters are processed; passing
     max_chapters limits the session (book status becomes 'paused' if more remain).
+    start_order/end_order restrict the run to a chapter_order range (inclusive);
+    pending chapters outside it are skipped (book ends 'paused').
 
-    POST /api/translate/books/{book_id}/run?method=api|web&max_chapters=N
+    POST /api/translate/books/{book_id}/run?method=api|web&max_chapters=N&start_order=A&end_order=B
     Response: ``{"message": str}``.
     Errors: 404 no book, 400 not a translated book, 409 a translation is
     already running for this book.
@@ -481,10 +484,13 @@ def run_translation(book_id: int, method: str = "api", max_chapters: int = None)
     # ... but two clicks can both pass the check above; translate_book does the
     # real atomic registration and raises TranslationRunningError for the loser.
     try:
-        translate_book(book_id, method=method, run_async=True, max_chapters=max_chapters)
+        translate_book(book_id, method=method, run_async=True, max_chapters=max_chapters,
+                       start_order=start_order, end_order=end_order)
     except TranslationRunningError as e:  # lost the race against a double click
         raise HTTPException(status_code=409, detail=str(e))
     msg = f"Translation started for {book['title']}."
+    if start_order is not None or end_order is not None:
+        msg += f" Chapters {start_order or 1} to {end_order or 'last'}."
     if max_chapters:
         msg += f" Limited to {max_chapters} chapters."
     return {"message": msg}

@@ -38,6 +38,8 @@ const getTranslateMethod = async () => {
  */
 const TranslateActions = ({ bookId, downloading, isCompleted, failedCount, totalChapters, docxLinks, onJobStarted, onJobCancelled }) => {
   const [maxChapters, setMaxChapters] = useState('');
+  const [rangeFrom, setRangeFrom] = useState('');
+  const [rangeTo, setRangeTo] = useState('');
 
   /**
    * Shared runner: confirm (optional) → pick method → call the start endpoint → notify parent.
@@ -60,6 +62,28 @@ const TranslateActions = ({ bookId, downloading, isCompleted, failedCount, total
   const handleTranslateAll = () => {
     const val = parseInt(maxChapters, 10);
     return runJob(method => translateApi.run(bookId, method, val > 0 ? val : null), 'Translate');
+  };
+
+  /**
+   * Translate only the pending chapters From..To (by chapter_order, inclusive;
+   * blank To = up to the last chapter), honoring the Max box (API call: run).
+   */
+  const handleTranslateRange = () => {
+    const from = parseInt(rangeFrom, 10);
+    const to = parseInt(rangeTo, 10);
+    // `!(from > 0)` is also true for NaN (empty box), unlike `from <= 0`.
+    // Number.isNaN(to) = To box left blank → open-ended range.
+    if (!(from > 0) || (!Number.isNaN(to) && to < from)) {
+      alert('Enter a valid range (From ≥ 1, To blank or ≥ From).');
+      return;
+    }
+    const range = Number.isNaN(to) ? { start_order: from } : { start_order: from, end_order: to };
+    const max = parseInt(maxChapters, 10);
+    return runJob(
+      method => translateApi.run(bookId, method, max > 0 ? max : null, range),
+      'Translate range',
+      `Translate pending chapters ${from} to ${Number.isNaN(to) ? 'last' : to}?`,
+    );
   };
 
   /** Re-translate failed chapters (API call: retranslate). */
@@ -136,10 +160,31 @@ const TranslateActions = ({ bookId, downloading, isCompleted, failedCount, total
               Translated book — content produced by the Translate tool.
             </span>
           ) : (
-            <button onClick={handleTranslateAll} disabled={totalChapters === 0}
-              className={`bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 ${BTN}`}>
-              Translate All
-            </button>
+            <>
+              <button onClick={handleTranslateAll} disabled={totalChapters === 0}
+                className={`bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 ${BTN}`}>
+                Translate All
+              </button>
+              <div className="flex items-center gap-1">
+                <label className="text-xs text-gray-500 whitespace-nowrap">From:</label>
+                <input type="number" min="1" value={rangeFrom}
+                  onChange={e => setRangeFrom(e.target.value)}
+                  placeholder="1"
+                  title="First chapter order to translate"
+                  className="w-16 border rounded px-2 py-1.5 text-sm text-center" />
+                <label className="text-xs text-gray-500 whitespace-nowrap">To:</label>
+                <input type="number" min="1" value={rangeTo}
+                  onChange={e => setRangeTo(e.target.value)}
+                  placeholder="last"
+                  title="Last chapter order to translate (blank = last)"
+                  className="w-16 border rounded px-2 py-1.5 text-sm text-center" />
+                <button onClick={handleTranslateRange} disabled={totalChapters === 0}
+                  className="bg-purple-600 hover:bg-purple-700 disabled:bg-gray-400 text-white px-3 py-2 rounded text-sm font-medium transition"
+                  title="Translate only pending chapters in this range">
+                  Translate Range
+                </button>
+              </div>
+            </>
           )}
         </>
       )}
