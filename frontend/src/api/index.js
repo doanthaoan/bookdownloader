@@ -142,4 +142,22 @@ export const translateApi = {
   cancel: (id) => api.post(`/translate/books/${id}/cancel`),
 };
 
+/**
+ * Download queue (one chapter download at a time). Items are added by the
+ * bookApi download/redownload/downloadChapter/updateFull calls; these manage them.
+ * list() → { paused, pause_reason, items: [{ id, book_id, book_title, action,
+ * params, status, queue_position, progress, message, ... }] }.
+ */
+export const queueApi = {
+  list: () => api.get('/queue/'),
+  cancel: (itemId) => api.post(`/queue/${itemId}/cancel`),
+  // to = 'top' | 'up' | 'down'
+  move: (itemId, to) => api.post(`/queue/${itemId}/move`, null, { params: { to } }),
+  retry: (itemId) => api.post(`/queue/${itemId}/retry`),
+  remove: (itemId) => api.delete(`/queue/${itemId}`),
+  clearFinished: () => api.post('/queue/clear-finished'),
+  pause: () => api.post('/queue/pause'),
+  resume: () => api.post('/queue/resume'),
+};
+
 export default api;

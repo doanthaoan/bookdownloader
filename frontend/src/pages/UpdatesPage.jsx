@@ -5,7 +5,8 @@ import Layout from '../components/Layout';
 
 /**
  * Updates page: asks the backend which ongoing books have new chapters
- * and lets the user append them (continue-extract).
+ * and lets the user append them (continue-extract), or queue Update &
+ * Download for one or all of them (download queue).
  * @param {{onViewBook: (id: number) => void}} props - opens BookDetails
  */
 const UpdatesPage = ({ onViewBook }) => {
@@ -44,6 +45,28 @@ const UpdatesPage = ({ onViewBook }) => {
     }
   };
 
+  /**
+   * Queue "Update & Download" (extract new chapters, then download them) for
+   * the given books, one request each (API call: bookApi.updateFull). They
+   * run one at a time on the Queue page. A book already queued answers 409
+   * and is reported, not fatal.
+   * @param {number[]} ids
+   */
+  const queueUpdates = async (ids) => {
+    const errors = [];
+    // for...of with await = one request after another (keeps the queue order = list order).
+    for (const id of ids) {
+      try {
+        await bookApi.updateFull(id);
+      } catch (err) {
+        const title = updatedBooks.find(b => b.id === id)?.title || id;
+        errors.push(`${title}: ${errMsg(err)}`);
+      }
+    }
+    const ok = ids.length - errors.length;
+    alert(`${ok} book(s) added to the download queue.` + (errors.length ? `\n\nNot added:\n${errors.join('\n')}` : ''));
+  };
+
   return (
     <Layout title="Updates" subtitle="Check ongoing books for new chapters">
       <div className="bg-white rounded-lg shadow p-6 mb-6">
@@ -70,6 +93,18 @@ const UpdatesPage = ({ onViewBook }) => {
       )}
 
       {updatedBooks.length > 0 && (
+        <div className="mb-3 flex justify-end">
+          <button
+            onClick={() => queueUpdates(updatedBooks.map(b => b.id))}
+            className="bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 rounded text-sm font-medium transition"
+            title="Add Update & Download for every book below to the download queue"
+          >
+            Queue all ({updatedBooks.length}) for Update & Download
+          </button>
+        </div>
+      )}
+
+      {updatedBooks.length > 0 && (
         <div className="bg-white rounded-lg shadow overflow-hidden">
           <table className="w-full">
             <thead>
@@ -92,7 +127,14 @@ const UpdatesPage = ({ onViewBook }) => {
                   <td className="px-6 py-4 text-sm text-gray-500">{b.author || '—'}</td>
                   <td className="px-6 py-4 text-sm text-gray-500 truncate max-w-[200px]">{b.old_last_chapter || '—'}</td>
                   <td className="px-6 py-4 text-sm text-blue-600 truncate max-w-[200px]">{b.new_last_chapter}</td>
-                  <td className="px-6 py-4 text-right">
+                  <td className="px-6 py-4 text-right whitespace-nowrap space-x-2">
+                    <button
+                      onClick={() => queueUpdates([b.id])}
+                      className="text-xs bg-teal-600 hover:bg-teal-700 text-white px-3 py-1.5 rounded transition"
+                      title="Extract the new chapters and download them (via the download queue)"
+                    >
+                      Queue Update & Download
+                    </button>
                     <button
                       onClick={() => handleContinueExtract(b.id)}
                       className="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded transition"

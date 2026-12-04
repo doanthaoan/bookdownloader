@@ -107,31 +107,32 @@ Every step below leaves the app runnable. Ship each sub-phase separately (`ship`
 - [x] **S** `_process_batch`: `except SiteBlockedError` → stop at once, the chapter stays `pending`, `self._blocked = info`; `run()` → book `paused`.
 - [x] **S** Migration: table `site_block_events (id, kind, started_at, last_seen_at, ended_at, code, ray_id, ip)`. `db.record_site_block` (insert, or refresh `last_seen_at` of the open episode) and `db.end_site_block` (called by the first successful chapter of a job). A list helper for the UI is deferred to 4E.
 - [x] **S** Statistics: "Blocked (IP ban)" card (`by_status.blocked`); `blocked` also appears in the status filter automatically.
-- [ ] Check on the real site: the next real ban → confirm `logs/cf_block_<date>.html` matched (adjust the markers if not).
+- [ ] **Check on the real site** (owner, at the next real ban — nothing to trigger on purpose):
+  1. **Detected?** Console shows `IP banned by Cloudflare (error 10xx, Ray …) — stopping the download.`; the book is `paused`, not full of `failed` chapters; Statistics shows "Blocked (IP ban)" ≥ 1.
+  2. **If detected:** `backend/data/logs/cf_block_<YYYY-MM-DD>.html` exists. Nothing else to do; keep the file as a test sample.
+  3. **If NOT detected** (chapters turned `failed` with a timeout error): open the ban page in that Chrome (or any browser on the same IP), press **Ctrl+U**, and save the source as `DEV/cf_block_real.html`. Then ask Claude to fix `detect_site_block` and add that file as a test sample. Reset the wrongly failed chapters with Re-download → failed.
+  4. **Note the times** (helps 4E): when the ban started (the Statistics `blocked` row / `site_block_events.started_at`) and, if you notice it, the first moment the site works again in a normal browser. Each later successful download also closes the episode automatically (`ended_at`).
 
-### 4B — Queue backend — M/L
-- [ ] **S** Migration: table `download_queue (id, book_id, action 'download'|'redownload'|'single'|'update_full', params TEXT JSON, status 'queued'|'running'|'done'|'failed'|'cancelled', position REAL, message, created_at, started_at, finished_at)`. DB CRUD: `enqueue`, `next_queued`, `set_queue_status`, `list_queue`, `move_queue_item`, `delete_queue_item`, `clear_finished`.
-- [ ] **M** New `services/download_queue.py` (stdlib only):
-  - `enqueue(book_id, action, params)`: refuses (False) if the book is already queued/running; sets the wake `Event`.
-  - `_worker()` daemon thread: loop → if the queue is paused or blocked, `event.wait(timeout)`; else take the next row → mark running → call the existing `download_book` / `redownload_book` / `download_single_chapter` / update-full body → mark done/failed with a message. The downloader reports the outcome (blocked / quota / cancelled) via return value or attributes.
-  - `start_worker()` called from `main.py` startup. On startup, rows left `running` (crash/restart) → back to `queued`.
-  - `cancel(item_id)`: queued → `cancelled` (worker never picks it); running → existing `cancel_download(book_id)`.
-  - Settings `queue_paused` (0/1) for pause/resume.
-  - Explain the threading in comments: daemon thread (dies with the process, never blocks shutdown), `Event.wait(timeout)` (sleep until woken or the timeout), why a DB table instead of `queue.Queue`.
-  - At this step nothing routes into the queue yet → no behavior change.
-- [ ] **S** Move the update-full background body out of `api/books.py` into a function (e.g. `extractor.update_full(book_id, max_chapters)`) so the worker can call it. No behavior change.
-- [ ] **M** New `api/queue.py` (prefix `/api/queue` in `main.py`): `GET /` (items + book title + live progress of the running one + queue state paused/blocked/next probe), `POST /` (enqueue), `POST /{id}/cancel`, `POST /{id}/move?to=up|down|top`, `POST /{id}/retry`, `DELETE /{id}`, `POST /clear-finished`, `POST /pause`, `POST /resume`. Wrappers in `frontend/src/api/index.js`.
-- [ ] **S** Switch the endpoints `download`, `redownload`, `single chapter` and `update-full` to `enqueue(...)` (default action). Response: `{"message", "queued": true, "position": n}`. 409 only when the SAME book is already queued/running. `/progress` adds `queued: true, queue_position` while waiting.
-- [ ] **S** `cancel-download` endpoint: also cancels the book's queued item.
-- [ ] **S** `cancel_all_downloads` on shutdown: running job cancelled; queued items stay queued (they resume after restart).
-- Check: enqueue 3 books → they run one after another; restart mid-run → the queue resumes; cancel a queued item → skipped.
+### 4B — Queue backend — M/L — ✅ v1.13.0
+- [x] **S** Migration: table `download_queue (id, book_id, action, params JSON, status queued|running|done|failed|cancelled, position REAL, message, created_at, started_at, finished_at)`. DB CRUD: `add_queue_item`, `get_queue_item`, `next_queued_item`, `open_queue_item_for_book`, `queue_position`, `update_queue_item`, `list_queue`, `requeue_running_items`, `delete_queue_item`, `clear_finished_queue`.
+- [x] **M** New `services/download_queue.py` (stdlib only): `enqueue` (refuses when the book is queued/running/active, under a `Lock`), a single daemon worker woken by an `Event`, `cancel_item` / `cancel_for_book`, `move_item`, `retry_item` (a new item; the old one stays as history), `delete_item`, `pause` / `resume` (settings `queue_paused`, `queue_pause_reason`), `start_worker` (requeues rows left `running`), `stop` (shutdown). Threading is explained in the module docstring.
+  - Outcome → status: ok → `done`; nothing downloaded and all failed → `failed`; cancelled → `cancelled`; **CF ban or every identity limited** (rotation already tried by the downloader) → back to `queued` at the head + queue **paused** with the reason (manual Resume until 4E).
+  - The downloader helpers (`download_book`, …) now return the finished downloader so the worker can read `_blocked` / `_limit_reached` / counts.
+- [x] **S** The update-full body moved from `api/books.py` to `download_queue.update_full` (cancel is honoured before its download step; a scrape failure now marks the item `failed` instead of only printing).
+- [x] **M** New `api/queue.py` (`/api/queue`): `GET /` (items + book title + live progress + paused/reason), `POST /{id}/cancel`, `POST /{id}/move?to=top|up|down`, `POST /{id}/retry`, `DELETE /{id}`, `POST /clear-finished`, `POST /pause`, `POST /resume`. `queueApi` wrappers in `frontend/src/api/index.js`. (No `POST /` enqueue: the book endpoints enqueue; add it if 4C needs it.)
+- [x] **S** `download`, `redownload`, `single chapter` and `update-full` enqueue. Response `{"message", "queue_item_id", "queue_position"}` (position None = started at once). 409 only when the SAME book is queued/running. `_ensure_idle` (delete, continue-extract, update-full) also refuses a queued book. `/progress` adds `queue_item_id`, `queue_status`, `queue_position`.
+- [x] **S** `cancel-download` also cancels the book's queued item.
+- [x] **S** Shutdown: `download_queue.stop()` then `cancel_all_downloads()`; the running item goes back to `queued` and resumes after the restart.
+- [x] Check: `tests/test_render.py::check_queue_outcome`, and a worker smoke test with fake downloads (order, duplicate refused, move/cancel, ban → requeue + pause → resume, retry).
+- [ ] **Check on the real app** (owner): queue 2–3 books from Book Details, then watch `GET http://127.0.0.1:8000/api/queue/` (or the console's `Queue: ...` lines) → they run one after another. Until 4C, the Book Details page only shows the running book; a queued book shows nothing yet (cancel it via `POST /api/queue/{id}/cancel` or `/docs`).
 
-### 4C — Queue UI — M
-- [ ] **M** New `pages/QueuePage.jsx` + nav entry in `App.jsx`: ordered list (position, cover/title → Book Details, action + params like "redownload 10–50", status badge, live progress of the running item via `getProgress`), per-item actions (Cancel, ↑, ↓, Top, Retry, Remove), header actions (Pause/Resume queue, Clear finished), a banner when blocked ("IP banned since 08:09 — next check 13:30"). Poll with `POLL_MS` while the queue is non-empty.
-- [ ] **S** Book Details (`DownloadActions` / `useBookProgress`): show "Queued #n" + Cancel when `progress.queued`; buttons read "Add to queue" while another book is running. Keep polling while queued.
-- [ ] **S** BookList: "Queued #n" / "Downloading" badge from one `GET /api/queue` call (polled only while the queue is non-empty).
-- [ ] **S** Updates page: "Queue all" button → enqueue `update_full` for every listed book (replaces the Phase 3 batch item).
-- Check: `npm run build`; enqueue from Book Details and from Updates, reorder and cancel on the Queue page.
+### 4C — Queue UI — M — ✅ v1.14.0
+- [x] **M** New `pages/QueuePage.jsx` + "Queue" nav entry: running → queued (with #) → recently finished; book title → Book Details; action + params ("Re-download chapters 10–50"); status badge; live chapter progress / identity / limit wait of the running item (from `GET /api/queue`); message + time for the others. Row actions: Top, ↑, ↓, Cancel (queued/running), Retry, Remove (finished). Header: Running/Paused, Pause/Resume, Clear finished. A red banner with the reason when the queue stopped itself (ban / daily limit). Polls every `POLL_MS` while the page is open.
+- [x] **S** Book Details: a queued book counts as busy in `useBookProgress` (polling continues, only the cancel button shows, labelled "Remove from Queue"). `BookHeader` shows "In the download queue: #n" or "Update & Download: checking the site…". (The buttons do not read "Add to queue": the queue position appears right after the click instead.)
+- [x] **S** BookList: "Queued #n" / "Downloading" badge next to the status; the ⬇ button is hidden for those books. One `GET /api/queue` per load, re-polled only while the queue has open items.
+- [x] **S** Updates page: "Queue Update & Download" per row and "Queue all (n) for Update & Download" (sequential requests, keeps the list order; already-queued books are reported).
+- Shared in `constants.js`: `queueStatusColors`, `QUEUE_ACTION_LABELS`, `queueBadgeText()`.
+- [ ] **Check on the real app** (owner): queue 2–3 books (Book Details / BookList ⬇ / Updates "Queue all") → the Queue page shows them in order, the running one with live progress; Top/↑/↓ reorder; Cancel on a queued one → `cancelled`; Book Details of a queued book → "In the download queue: #n" + "Remove from Queue".
 
 ### 4D — Pacing (chapter limiter + human jitter) — S
 - [ ] **S** `downloader.py`: one module-level chapter pacer (`threading.Lock` + `next_allowed` time). `pace_chapter()` reserves the next slot (`max(now, next_allowed)`, then `+= uniform(delay_min, delay_max)`), releases the lock, then sleeps until the slot. It replaces the per-job `time.sleep(randint(delay_min, delay_max))`. With one worker this mainly removes the burst when one queued book ends and the next one starts (the pacing carries over between jobs), and it also covers the Text Cleaning test fetch. Decide on `BETWEEN_CHAPTER_PAUSE`: fold it into the pacer or turn it into a setting.

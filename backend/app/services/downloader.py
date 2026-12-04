@@ -952,19 +952,35 @@ class TruyenWikiDownloader:
 # Module-level helpers used by the API (each runs inside a background thread)
 # ---------------------------------------------------------------------------
 
-def download_book(book_id: int, max_chapters: int = None):
-    """Download the pending chapters of a book (see TruyenWikiDownloader.run)."""
-    TruyenWikiDownloader(book_id).run(max_chapters=max_chapters)
+def download_book(book_id: int, max_chapters: int = None) -> "TruyenWikiDownloader":
+    """Download the pending chapters of a book (see TruyenWikiDownloader.run).
+
+    Returns:
+        The finished downloader, so the queue can read how the job ended
+        (`_blocked`, `_limit_reached`, `_cancel_flag`, `_success_count`, ...).
+        The quotes around the return type are a "forward reference" (allowed
+        even where the name is not defined yet).
+    """
+    dl = TruyenWikiDownloader(book_id)
+    dl.run(max_chapters=max_chapters)
+    return dl
 
 
 def redownload_book(book_id: int, all_chapters: bool = False,
                     count: int = None, start_order: int = None,
-                    end_order: int = None):
-    """Re-download chapters into the DB (see run_redownload for the selection rules)."""
-    TruyenWikiDownloader(book_id).run_redownload(
-        all_chapters=all_chapters, count=count, start_order=start_order, end_order=end_order)
+                    end_order: int = None) -> "TruyenWikiDownloader":
+    """Re-download chapters into the DB (see run_redownload for the selection rules).
+
+    Returns: the finished downloader (see download_book).
+    """
+    dl = TruyenWikiDownloader(book_id)
+    dl.run_redownload(all_chapters=all_chapters, count=count,
+                      start_order=start_order, end_order=end_order)
+    return dl
 
 
-def download_single_chapter(book_id: int, chapter_id: int):
-    """Download one chapter into the DB."""
-    TruyenWikiDownloader(book_id).run_single(chapter_id)
+def download_single_chapter(book_id: int, chapter_id: int) -> "TruyenWikiDownloader":
+    """Download one chapter into the DB. Returns: the finished downloader (see download_book)."""
+    dl = TruyenWikiDownloader(book_id)
+    dl.run_single(chapter_id)
+    return dl

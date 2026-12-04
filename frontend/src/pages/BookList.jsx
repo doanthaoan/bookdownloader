@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { bookApi, errMsg } from '../api';
-import { bookStatusColors, BOOK_STATUS_OPTIONS, WEB_STATUS_OPTIONS, webStatusClass, isTranslated } from '../constants';
+import { bookApi, queueApi, errMsg } from '../api';
+import { bookStatusColors, BOOK_STATUS_OPTIONS, WEB_STATUS_OPTIONS, webStatusClass, isTranslated, POLL_MS, queueBadgeText } from '../constants';
 import Layout from '../components/Layout';
 
 /** Books per page requested from the backend. */
@@ -35,6 +35,33 @@ const BookList = ({ onViewBook }) => {
 
   /** Ask the list effect below to fetch again. Functional setState reads the latest value. */
   const reload = () => setReloadTick(t => t + 1);
+
+  // Download-queue badges: {book_id: "Queued #2" | "Downloading"}.
+  const [queueBadges, setQueueBadges] = useState({});
+  const [queueTick, setQueueTick] = useState(0);
+
+  // Load the queue on mount / reload / after a Download click, and keep
+  // re-loading every POLL_MS only while some item is still open (a chained
+  // setTimeout, so an empty queue costs no requests). The cleanup stops the
+  // chain when the effect re-runs or the page closes.
+  useEffect(() => {
+    let cancelled = false;
+    let timer;
+    const load = () => queueApi.list()
+      .then(res => {
+        if (cancelled) return;
+        const badges = {};
+        for (const item of res.data.items) {
+          const text = queueBadgeText(item);
+          if (text) badges[item.book_id] = text;
+        }
+        setQueueBadges(badges);
+        if (Object.keys(badges).length) timer = setTimeout(load, POLL_MS);
+      })
+      .catch(() => {});
+    load();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [queueTick, reloadTick]);
 
   // Load the tag dropdown once on mount.
   useEffect(() => {
@@ -124,6 +151,7 @@ const BookList = ({ onViewBook }) => {
     try {
       const res = await bookApi.download(id);
       alert(res.data.message);
+      setQueueTick(t => t + 1);  // show the new Queued/Downloading badge
     } catch (err) {
       alert('Download start failed: ' + errMsg(err));
     }
@@ -330,6 +358,12 @@ const BookList = ({ onViewBook }) => {
                     <span className={`inline-block px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap ${bookStatusColors[book.download_status] || 'bg-gray-100 text-gray-800'}`}>
                       {book.download_status.replace(/_/g, ' ')}
                     </span>
+                    {queueBadges[book.id] && (
+                      <span className="ml-1 inline-block px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap bg-blue-100 text-blue-700"
+                        title="Download queue (see the Queue page)">
+                        {queueBadges[book.id]}
+                      </span>
+                    )}
                   </td>
                   <td className="p-2 text-right whitespace-nowrap">
                     <button onClick={() => onViewBook(book.id)}
@@ -337,7 +371,7 @@ const BookList = ({ onViewBook }) => {
                       📋
                     </button>
                     {/* Downloaded books can be started from here; translated books are run from BookDetails. */}
-                    {book.download_status !== 'completed' && book.download_status !== 'in_progress' && !isTranslated(book) && (
+                    {book.download_status !== 'completed' && book.download_status !== 'in_progress' && !isTranslated(book) && !queueBadges[book.id] && (
                       <button onClick={() => handleDownload(book.id)}
                         className="text-xs text-gray-500 hover:text-green-600 px-1.5 py-1 transition" title="Download">
                         ⬇

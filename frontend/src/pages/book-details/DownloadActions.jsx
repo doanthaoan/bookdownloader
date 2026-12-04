@@ -17,7 +17,8 @@ const BTN = 'text-white px-5 py-2 rounded text-sm font-medium transition';
  *
  * @param {object} props
  * @param {object} props.book - book row (id, book_url, book_web_status)
- * @param {boolean} props.downloading - a job is running
+ * @param {boolean} props.downloading - a job is running, or the book is in the download queue
+ * @param {boolean} props.queued - the book waits in the download queue (not started yet)
  * @param {boolean} props.isCompleted - book status is completed(_with_errors)
  * @param {number} props.failedCount
  * @param {number} props.totalChapters
@@ -26,7 +27,7 @@ const BTN = 'text-white px-5 py-2 rounded text-sm font-medium transition';
  * @param {() => void} props.onJobCancelled
  * @param {() => void} props.onRefresh
  */
-const DownloadActions = ({ book, downloading, isCompleted, failedCount, totalChapters, docxLinks, onJobStarted, onJobCancelled, onRefresh }) => {
+const DownloadActions = ({ book, downloading, queued, isCompleted, failedCount, totalChapters, docxLinks, onJobStarted, onJobCancelled, onRefresh }) => {
   const bookId = book.id;
   // Form inputs used only by this panel, so the state lives here.
   const [maxChapters, setMaxChapters] = useState('');
@@ -85,9 +86,9 @@ const DownloadActions = ({ book, downloading, isCompleted, failedCount, totalCha
     );
   };
 
-  /** Cancel the running download (API call: cancelDownload). */
+  /** Cancel the running download, or remove the book from the queue (API call: cancelDownload). */
   const handleCancel = async () => {
-    if (!confirm('Cancel download? Progress will be saved.')) return;
+    if (!confirm(queued ? 'Remove this book from the download queue?' : 'Cancel download? Progress will be saved.')) return;
     try {
       await bookApi.cancelDownload(bookId);
       onJobCancelled();
@@ -150,7 +151,7 @@ const DownloadActions = ({ book, downloading, isCompleted, failedCount, totalCha
     return (
       <div className="flex flex-wrap gap-2 items-center">
         <button onClick={handleCancel} className={`bg-red-600 hover:bg-red-700 ${BTN}`}>
-          Cancel Download
+          {queued ? 'Remove from Queue' : 'Cancel Download'}
         </button>
       </div>
     );

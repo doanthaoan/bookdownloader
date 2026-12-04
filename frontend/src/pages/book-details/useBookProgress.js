@@ -70,10 +70,13 @@ export default function useBookProgress(refresh) {
 
   /**
    * Update polling/downloading from a progress response.
-   * @param {{active?: boolean}} p
+   * @param {{active?: boolean, queue_status?: string|null}} p
    */
   const applyProgress = (p) => {
-    if (p?.active) {
+    // A book waiting in the download queue (queue_status 'queued'), or whose
+    // queue item runs but has no downloader yet (Update & Download still
+    // extracting), counts as busy too: keep polling and show Cancel.
+    if (p?.active || p?.queue_status) {
       // Page opened mid-job (or job started elsewhere): begin polling.
       if (!pollingRef.current) startPolling();
       sawActiveRef.current = true;

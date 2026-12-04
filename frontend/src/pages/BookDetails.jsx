@@ -63,7 +63,9 @@ const BookDetails = ({ bookId, onBack }) => {
         const p = (await (isTranslated(book) ? translateApi.progress(bookId) : bookApi.getProgress(bookId))
           .catch(() => ({ data: { active: false } }))).data;
         const counts = `${p.success_count}/${p.fail_count}`;
-        if (p.active && counts === lastCountsRef.current) {
+        // `|| p.queue_status`: while the book only waits in the queue the
+        // counts stay the same, so this also skips the reload then.
+        if ((p.active || p.queue_status) && counts === lastCountsRef.current) {
           // Nothing finished since the last reload: just update the progress bar.
           setProgress(p);
           applyProgress(p);
@@ -281,6 +283,7 @@ const BookDetails = ({ bookId, onBack }) => {
             <DownloadActions
               book={book}
               downloading={downloading}
+              queued={progress?.queue_status === 'queued'}
               isCompleted={isCompleted}
               failedCount={failedCount}
               totalChapters={totalChapters}

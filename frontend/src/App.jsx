@@ -10,6 +10,7 @@ import UpdatesPage from './pages/UpdatesPage';
 import TextCleaning from './pages/TextCleaning';
 import Translate from './pages/Translate';
 import Statistics from './pages/Statistics';
+import QueuePage from './pages/QueuePage';
 
 /**
  * Root component and poor-man's router: the current page lives in state
@@ -46,6 +47,8 @@ function App() {
         return <LogsViewer />;
       case 'updates':
         return <UpdatesPage onViewBook={(id) => navigateTo('bookdetails', id)} />;
+      case 'queue':
+        return <QueuePage onViewBook={(id) => navigateTo('bookdetails', id)} />;
       case 'textcleaning':
         return <TextCleaning />;
       case 'translate':

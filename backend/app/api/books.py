@@ -10,9 +10,12 @@ Why every endpoint is a plain ``def`` (not ``async def``): FastAPI runs plain
 that inside ``async def`` would freeze the single asyncio event loop -- i.e.
 every other request, including the progress polling, would hang.
 
-Long jobs (extract, download, update) are handed to FastAPI ``BackgroundTasks``:
-the task function runs AFTER the HTTP response has been sent, so the browser
-gets "started" right away and polls ``/{book_id}/progress`` afterwards.
+Chapter downloads (download, redownload, single chapter, update-full) go into
+the download queue (services/download_queue.py), which runs them one at a
+time. Other long jobs (extract, continue-extract, DOCX import) are handed to
+FastAPI ``BackgroundTasks``: the task function runs AFTER the HTTP response has
+been sent. Either way the browser gets an answer right away and polls
+``/{book_id}/progress`` afterwards.
 
 Invariant (see app/services/docx_exporter.py): the DB is the source of truth.
 DOCX files are always derived from it; corrections are applied at render time
@@ -34,9 +37,9 @@ import sqlite3
 import shutil
 from app.database import get_database
 from app.services.extractor import ChapterListExtractor, extract_chapters_for_book
-from app.services.downloader import (download_book, cancel_download, get_download_progress,
-                                     is_download_active, redownload_book, download_single_chapter,
-                                     register_download)
+from app.services import download_queue
+from app.services.downloader import (cancel_download, get_download_progress,
+                                     is_download_active, register_download)
 from app.services.translator import get_translation_progress
 from app.services.docx_exporter import (build_book_docx, build_render_rules,
                                         apply_rules, apply_paragraphs,
@@ -112,9 +115,36 @@ def _ensure_idle(book_id: int):
     """
     if is_download_active(book_id):
         raise HTTPException(status_code=409, detail="A download is running for this book. Cancel it first.")
+    if download_queue.queue_info(book_id)['queue_status']:
+        raise HTTPException(status_code=409, detail="This book is in the download queue. Cancel it first.")
     progress = get_translation_progress(book_id)
     if progress and progress.get("active"):
         raise HTTPException(status_code=409, detail="A translation is running for this book. Cancel it first.")
+
+
+def _enqueue(book: dict, action: str, params: dict, what: str) -> dict:
+    """Put a chapter-download job for `book` in the download queue (Phase 4B).
+
+    Args:
+        book: the book row (already checked to exist).
+        action / params: see download_queue.ACTIONS.
+        what: human label for the message, e.g. "Download".
+
+    Returns:
+        ``{"message", "queue_item_id", "queue_position"}``; queue_position is
+        None when the item already started (the queue was idle).
+
+    Raises:
+        HTTPException 409 if the book is already queued or downloading.
+    """
+    item = download_queue.enqueue(book['id'], action, params)
+    if not item:
+        raise HTTPException(status_code=409, detail="This book is already queued or downloading.")
+    # Re-read: the worker may have started it in the meantime (idle queue).
+    pos = download_queue.queue_info(book['id'])['queue_position']
+    where = f"queued (#{pos})" if pos else "started"
+    return {"message": f"{what} {where} for {book['title']}.",
+            "queue_item_id": item['id'], "queue_position": pos}
 
 
 class UpdateBookInfoRequest(BaseModel):
@@ -309,62 +339,47 @@ def get_chapters(book_id: int):
     return chapters
 
 @router.post("/{book_id}/download")
-def download_book_task(book_id: int, background_tasks: BackgroundTasks, max_chapters: int = None):
+def download_book_task(book_id: int, max_chapters: int = None):
     """
-    Start downloading the book's chapters into the DB.
-    Runs in background.
+    Queue a download of the book's pending chapters into the DB.
     max_chapters: Limit the number of chapters to download in this session (for rate limiting).
 
     POST /api/books/{book_id}/download?max_chapters=N
 
-    Response: ``{"message": str}``.
-    Errors: 404 no book; 409 a download is already running; 400 for translated
+    Response: see _enqueue (``{"message", "queue_item_id", "queue_position"}``).
+    Errors: 404 no book; 409 already queued/downloading; 400 for translated
     books (their content comes from the Translate tool, not the website).
-    Side effects (in background): OPENS CHROME, downloads pending chapters,
-    writes chapter content/status to the DB. No DOCX is built.
+    Side effects: adds a download_queue item. When it runs (at once if the
+    queue is idle): OPENS CHROME, downloads pending chapters, writes chapter
+    content/status to the DB. No DOCX is built.
     """
     book = db.get_book(book_id)
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
-    # Friendly early 409. The downloader's register_download() is the real
-    # one-job-per-book lock, in case two requests slip past this check.
-    if get_download_progress(book_id):
-        raise HTTPException(status_code=409, detail="A download is already running for this book.")
     if book.get('is_translated'):
         raise HTTPException(status_code=400, detail="Translated book — content is produced by the Translate tool, not by web download.")
-
-    # Exceptions in a background task can't reach the client any more (the
-    # response is already sent), so catch and log them here.
-    def run_download():
-        try:
-            download_book(book_id, max_chapters=max_chapters)
-        except Exception as e:
-            print(f"Download failed: {e}")
-
-    background_tasks.add_task(run_download)
-    msg = f"Download started for {book['title']}."
-    if max_chapters:
-        msg += f" Limited to {max_chapters} chapters."
-    return {"message": msg}
+    return _enqueue(book, 'download', {'max_chapters': max_chapters}, "Download")
 
 @router.post("/{book_id}/cancel-download")
 def cancel_download_task(book_id: int):
     """
-    Cancel an active download for a book.
-    The downloader will finish the current chapter and stop.
+    Cancel the book's download: a queued item is removed from the queue; a
+    running download finishes the current chapter and stops.
 
     POST /api/books/{book_id}/cancel-download
-    Response: ``{"message": str}``. Errors: 404 if no download is active.
-    Side effect: sets the job's cancel flag (cooperative cancellation).
+    Response: ``{"message": str}``. Errors: 404 if nothing is queued or active.
+    Side effect: queue item -> 'cancelled', or the job's cancel flag is set
+    (cooperative cancellation).
     """
-    cancelled = cancel_download(book_id)
+    # `or` short-circuits: cancel_download only runs when no queue item was
+    # cancelled (a running queue item already calls it itself).
+    cancelled = download_queue.cancel_for_book(book_id) or cancel_download(book_id)
     if cancelled:
         return {"message": f"Cancellation requested for download task {book_id}."}
     raise HTTPException(status_code=404, detail="No active download found for this book.")
 
 @router.post("/{book_id}/redownload")
-def redownload_book_task(book_id: int, background_tasks: BackgroundTasks,
-                               all_chapters: bool = False, count: int = None,
+def redownload_book_task(book_id: int, all_chapters: bool = False, count: int = None,
                                start_order: int = None, end_order: int = None):
     """Re-download chapters, overwriting their stored content in the DB.
 
@@ -376,26 +391,14 @@ def redownload_book_task(book_id: int, background_tasks: BackgroundTasks,
     POST /api/books/{book_id}/redownload?all_chapters=..&count=..&start_order=..&end_order=..
     (FastAPI parses "true"/"false"/"1"/"0" into the bool param.)
 
-    Response: ``{"message": str}`` describing which chapters were selected.
-    Errors: 404 no book, 409 a download is already running.
-    Side effects (in background): OPENS CHROME, updates chapter rows. No DOCX
-    is written (export on demand via export-corrected).
+    Response: see _enqueue; the message says which chapters were selected.
+    Errors: 404 no book, 409 already queued/downloading.
+    Side effects: adds a download_queue item; when it runs: OPENS CHROME,
+    updates chapter rows. No DOCX is written (export on demand via export-corrected).
     """
     book = db.get_book(book_id)
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
-    if get_download_progress(book_id):
-        raise HTTPException(status_code=409, detail="A download is already running for this book.")
-
-    def run():
-        try:
-            redownload_book(book_id, all_chapters=all_chapters,
-                            count=count, start_order=start_order,
-                            end_order=end_order)
-        except Exception as e:
-            print(f"Redownload failed: {e}")
-
-    background_tasks.add_task(run)
     # Human-readable label for the response; precedence mirrors redownload_book:
     # count > range > all > failed-only.
     if count is not None and count > 0:
@@ -406,30 +409,23 @@ def redownload_book_task(book_id: int, background_tasks: BackgroundTasks,
         label = "all chapters"
     else:
         label = "failed chapters"
-    return {"message": f"Re-download started for {book['title']} ({label})."}
+    return _enqueue(book, 'redownload', {'all_chapters': all_chapters, 'count': count,
+                                         'start_order': start_order, 'end_order': end_order},
+                    f"Re-download of {label}")
 
 @router.post("/{book_id}/chapters/{chapter_id}/download")
-def download_single_chapter_task(book_id: int, chapter_id: int, background_tasks: BackgroundTasks):
-    """POST /api/books/{book_id}/chapters/{chapter_id}/download -- download a
-    single chapter into the DB.
+def download_single_chapter_task(book_id: int, chapter_id: int):
+    """POST /api/books/{book_id}/chapters/{chapter_id}/download -- queue a
+    download of a single chapter into the DB.
 
-    Response: ``{"message": str}``. Errors: 404 no book, 409 download running.
-    Side effects (in background): OPENS CHROME, updates that chapter row.
+    Response: see _enqueue. Errors: 404 no book, 409 already queued/downloading.
+    Side effects: adds a download_queue item; when it runs: OPENS CHROME,
+    updates that chapter row.
     """
     book = db.get_book(book_id)
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
-    if get_download_progress(book_id):
-        raise HTTPException(status_code=409, detail="A download is already running for this book.")
-
-    def run():
-        try:
-            download_single_chapter(book_id, chapter_id)
-        except Exception as e:
-            print(f"Single chapter download failed: {e}")
-
-    background_tasks.add_task(run)
-    return {"message": f"Download started for chapter {chapter_id} of '{book['title']}'."}
+    return _enqueue(book, 'single', {'chapter_id': chapter_id}, f"Download of chapter {chapter_id}")
 
 @router.get("/{book_id}/progress")
 def get_progress(book_id: int):
@@ -442,6 +438,8 @@ def get_progress(book_id: int):
         in-memory job tracker;
       * idle: ``{"active": False, "download_status", "downloaded_chapters",
         "total_chapters"}`` read from the DB row.
+    Both also carry ``queue_item_id``, ``queue_status`` ('queued'|'running'|None)
+    and ``queue_position`` (1 = runs next) from download_queue.queue_info.
     Errors: 404 only when idle AND the book does not exist.
     """
     progress = get_download_progress(book_id)
@@ -454,8 +452,11 @@ def get_progress(book_id: int):
             "download_status": book['download_status'],
             "downloaded_chapters": book['downloaded_chapters'] or 0,
             "total_chapters": book['total_chapters'] or 0,
+            # `**dict` inside a dict literal merges its keys in.
+            **download_queue.queue_info(book_id),
         }
     return {
+        **download_queue.queue_info(book_id),
         "active": True,
         "download_status": "in_progress",
         "success_count": progress["success_count"],
@@ -888,76 +889,28 @@ def check_for_updates():
     return {"updated": len(updated), "books": updated}
 
 @router.post("/{book_id}/update-full")
-def update_book_full(book_id: int, background_tasks: BackgroundTasks, max_chapters: int = None):
+def update_book_full(book_id: int, max_chapters: int = None):
     """
     One-click update: re-scrape book info, extract new chapters, and download them.
     Combines check-updates + continue-extract + download into a single endpoint.
 
     POST /api/books/{book_id}/update-full?max_chapters=N
 
-    Background flow (each step can stop early, cheapest checks first):
-      1. scrape the book page (one page load) and save info/tags/cover;
-      2. if the site's latest chapter URL is already in OUR chapters table
-         -> nothing new, stop (skips the expensive full list scrape);
-      3. otherwise scrape the full chapter list and append only unknown chapters;
-      4. close that Chrome, then if anything was added run the normal
-         download (which opens its own Chrome) limited to max_chapters.
+    Queued like every chapter download (Phase 4B). The steps themselves live
+    in download_queue.update_full (scrape info -> stop if nothing new ->
+    extract new chapters -> download them, limited to max_chapters).
 
-    Response: ``{"message"}`` immediately.
-    Errors: 404 no book, 409 a download/translation is running.
-    Side effects: opens Chrome (twice, sequentially), writes book info, new
-    chapter rows and chapter content (no DOCX).
+    Response: see _enqueue.
+    Errors: 404 no book, 409 queued / a download or translation is running.
+    Side effects: adds a download_queue item; when it runs: opens Chrome
+    (twice, sequentially), writes book info, new chapter rows and chapter
+    content (no DOCX).
     """
     book = db.get_book(book_id)
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
     _ensure_idle(book_id)
-
-    def run():
-        extractor = ChapterListExtractor()
-        # Defined before the try so it exists for step 4 even if we return early.
-        added = 0
-        try:
-            # Step 1: Re-scrape book info (cheap — one page load)
-            info = extractor.scrape_book_info(book['book_url'])
-            if not info or not info.get('last_chapter_url'):
-                print(f"⚠️ Could not scrape book info for {book['title']}")
-                # `return` inside try still runs the finally block below.
-                return
-            extractor.save_book_info(book_id, book['seo_title_basic'], info)
-
-            # Step 2: Is their latest chapter already in OUR chapters table?
-            conn = db._get_connection()
-            row = conn.execute(
-                "SELECT 1 FROM chapters WHERE book_id = ? AND chapter_url = ? LIMIT 1",
-                (book_id, info['last_chapter_url'])
-            ).fetchone()
-            if row:
-                print(f"ℹ️ No new chapters for {book['title']} (latest chapter already in DB)")
-                return
-
-            # Step 3: New chapter detected — extract the list; each page's new
-            # chapters are appended as it is read. On a part-way failure we
-            # still download whatever was added.
-            added, ok = extractor.extract_chapter_list(book['book_url'], book_id)
-            if not ok:
-                print(f"⚠️ Chapter list incomplete for {book['title']} ({added} new saved)")
-        finally:
-            # Close the extractor's Chrome before the downloader opens its own.
-            extractor.close()
-
-        # Step 4: Download the new chapters
-        # Note: _ensure_idle ran at request time; a download started between then
-        # and here is caught by the downloader's own register_download() lock.
-        if added:
-            try:
-                download_book(book_id, max_chapters=max_chapters)
-            except Exception as e:
-                print(f"❌ Download failed: {e}")
-
-    background_tasks.add_task(run)
-    return {"message": f"Full update started for {book['title']}. Checking & downloading new chapters..."}
-
+    return _enqueue(book, 'update_full', {'max_chapters': max_chapters}, "Full update")
 
 @router.post("/{book_id}/continue-extract")
 def continue_extract(book_id: int, background_tasks: BackgroundTasks):

@@ -12,6 +12,31 @@ All notable changes to this project are documented here.
 
 ---
 
+## [1.14.0] — 2026-12-05
+
+### Added
+
+- **Queue page** (Phase 4C, new "Queue" tab). Shows the running item with live chapter progress, then queued items in run order, then recently finished ones with their result. Per item: Top / ↑ / ↓, Cancel, Retry, Remove. For the whole queue: Pause / Resume and Clear finished. When the queue stopped itself (Cloudflare ban or daily limit), a red banner gives the reason.
+- **Queue state everywhere else:**
+  - Book Details: a queued book shows "In the download queue: #n" and a **Remove from Queue** button.
+  - Book List: "Queued #n" / "Downloading" badges.
+  - Updates page: **Queue Update & Download** per book and **Queue all** (runs them one after another).
+
+## [1.13.0] — 2026-12-05
+
+### Added
+
+- **Download queue** (Phase 4B, backend). Download, Re-download, single chapter and Update & Download no longer start a separate job each. They are queued, and ONE worker runs them one after another, so the site never sees two books at once. An idle queue starts the item immediately (same feel as before); a busy one answers "queued (#n)".
+  - The queue is the `download_queue` table, so it survives a restart: an item that was running goes back to the head and resumes.
+  - **Cloudflare ban, or every access identity at the daily limit** (accounts are still rotated first): the item goes back to the head and the queue pauses with the reason. Resume with `POST /api/queue/resume` (automatic in a later phase).
+  - New `/api/queue` endpoints: list (with live progress), cancel, move top/up/down, retry, remove, clear finished, pause/resume. `/books/{id}/progress` now includes `queue_status` / `queue_position`. Cancel Download also removes a queued item.
+  - The Queue page and badges come in Phase 4C.
+
+### Changed
+
+- Update & Download marks its queue item `failed` when the book page cannot be scraped or the chapter list fails with nothing new (it used to only print).
+- Delete / Continue Extract / Update & Download return 409 while the book is queued.
+
 ## [1.12.0] — 2026-12-04
 
 ### Added

@@ -113,6 +113,15 @@ const BookHeader = ({ book, tags, completedChapters, totalChapters, failedCount,
           )}
         </div>
       )}
+
+      {/* Download queue (no live downloader yet): waiting, or Update & Download still extracting. */}
+      {!progress?.active && progress?.queue_status && (
+        <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded text-sm text-blue-800">
+          {progress.queue_status === 'queued'
+            ? `In the download queue: #${progress.queue_position}. It starts when the books before it are done (see the Queue page).`
+            : 'Update & Download: checking the site and extracting new chapters…'}
+        </div>
+      )}
     </>
   );
 };

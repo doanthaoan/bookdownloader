@@ -6,6 +6,7 @@ const navItems = [
   { id: 'booklist', label: 'Book List' },
   { id: 'extract', label: 'Extract Book' },
   { id: 'updates', label: 'Updates' },
+  { id: 'queue', label: 'Queue' },
   { id: 'textcleaning', label: 'Text Cleaning' },
   { id: 'translate', label: 'Translate' },
   { id: 'statistics', label: 'Statistics' },

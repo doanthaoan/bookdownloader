@@ -336,6 +336,26 @@ class NovelDatabase:
             )
         """)
 
+        # Download queue (Phase 4B): chapter-download jobs run one at a time by
+        # services/download_queue.py. A table (not an in-memory queue.Queue) so
+        # the queue survives a server restart. position is REAL so an item can
+        # be moved to the top with "min - 1" without renumbering the others.
+        # params = JSON object of the action's keyword arguments.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS download_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                book_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                params TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'queued',
+                position REAL NOT NULL,
+                message TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
+            )
+        """)
+
         # Seed defaults if table is empty (so deleting all rules on purpose
         # brings the defaults back on the next restart).
         # fetchone()[0] = first column of the single result row.
@@ -1157,6 +1177,117 @@ class NovelDatabase:
         conn.execute("UPDATE site_block_events SET ended_at = ? WHERE kind = ? AND ended_at IS NULL",
                      (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), kind))
         conn.commit()
+
+    # === DOWNLOAD QUEUE (Phase 4B, used by services/download_queue.py) ===
+    # Item status: queued → running → done | failed | cancelled.
+
+    def add_queue_item(self, book_id: int, action: str, params: str) -> int:
+        """Append a job at the END of the queue.
+
+        Args:
+            book_id: book to work on.
+            action: 'download' | 'redownload' | 'single' | 'update_full'.
+            params: JSON text of the action's keyword arguments.
+
+        Returns:
+            The new item id (cursor.lastrowid).
+
+        Side effects: INSERT + commit. Does NOT check for duplicates — the
+        queue service does that under its lock.
+        """
+        conn = self._get_connection()
+        # COALESCE(x, 0) = x, or 0 when the table is empty (MAX of nothing = NULL).
+        pos = conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM download_queue").fetchone()[0]
+        cur = conn.execute("""
+            INSERT INTO download_queue (book_id, action, params, position, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (book_id, action, params, pos, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        return cur.lastrowid
+
+    def get_queue_item(self, item_id: int) -> dict | None:
+        """Return one queue row as a dict, or None if it does not exist."""
+        row = self._get_connection().execute(
+            "SELECT * FROM download_queue WHERE id = ?", (item_id,)).fetchone()
+        return dict(row) if row else None
+
+    def next_queued_item(self) -> dict | None:
+        """Return the 'queued' item with the lowest position (next to run), or None."""
+        row = self._get_connection().execute(
+            "SELECT * FROM download_queue WHERE status = 'queued' ORDER BY position LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def open_queue_item_for_book(self, book_id: int) -> dict | None:
+        """Return the book's 'queued' or 'running' item (at most one exists), or None."""
+        row = self._get_connection().execute(
+            "SELECT * FROM download_queue WHERE book_id = ? AND status IN ('queued', 'running') LIMIT 1",
+            (book_id,)).fetchone()
+        return dict(row) if row else None
+
+    def queue_position(self, item: dict) -> int:
+        """1-based place of a 'queued' item among the queued ones (1 = runs next)."""
+        return self._get_connection().execute(
+            "SELECT COUNT(*) FROM download_queue WHERE status = 'queued' AND position <= ?",
+            (item['position'],)).fetchone()[0]
+
+    def update_queue_item(self, item_id: int, **fields):
+        """Change columns of one queue item.
+
+        Args:
+            item_id: the row to change.
+            **fields: column=value pairs; only status, message, position,
+                started_at and finished_at are allowed (others are ignored).
+
+        Side effects: UPDATE + commit (nothing when no allowed field is given).
+        """
+        allowed = {'status', 'message', 'position', 'started_at', 'finished_at'}
+        # Dict comprehension: keep only the allowed keys (never trust column names).
+        fields = {k: v for k, v in fields.items() if k in allowed}
+        if not fields:
+            return
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        conn = self._get_connection()
+        conn.execute(f"UPDATE download_queue SET {sets} WHERE id = ?", (*fields.values(), item_id))
+        conn.commit()
+
+    def list_queue(self, finished_limit: int = 50) -> list:
+        """Queue rows for the Queue page, with the book title.
+
+        Returns:
+            list of dicts: running first, then queued by position, then the
+            `finished_limit` most recently finished (done/failed/cancelled).
+        """
+        conn = self._get_connection()
+        # LEFT JOIN keeps the item even if its book was deleted (title = NULL).
+        base = """SELECT q.*, b.title AS book_title FROM download_queue q
+                  LEFT JOIN books b ON b.id = q.book_id"""
+        open_rows = conn.execute(base + """ WHERE q.status IN ('running', 'queued')
+            ORDER BY q.status = 'queued', q.position""").fetchall()
+        done_rows = conn.execute(base + """ WHERE q.status NOT IN ('running', 'queued')
+            ORDER BY q.finished_at DESC LIMIT ?""", (finished_limit,)).fetchall()
+        return [dict(r) for r in open_rows + done_rows]
+
+    def requeue_running_items(self):
+        """Startup recovery: items left 'running' by a crash/restart go back to 'queued'.
+
+        Side effects: UPDATE + commit. They keep their position, so they run first.
+        """
+        conn = self._get_connection()
+        conn.execute("UPDATE download_queue SET status = 'queued', started_at = NULL WHERE status = 'running'")
+        conn.commit()
+
+    def delete_queue_item(self, item_id: int):
+        """Delete one queue row (the service only allows this for non-running items)."""
+        conn = self._get_connection()
+        conn.execute("DELETE FROM download_queue WHERE id = ?", (item_id,))
+        conn.commit()
+
+    def clear_finished_queue(self) -> int:
+        """Delete every done/failed/cancelled item. Returns how many were deleted."""
+        conn = self._get_connection()
+        cur = conn.execute("DELETE FROM download_queue WHERE status IN ('done', 'failed', 'cancelled')")
+        conn.commit()
+        return cur.rowcount
 
     def _build_log_filter(self, start=None, end=None, request_type=None, status=None,
                           session_type=None, domain=None, prefix: str = "") -> tuple:

@@ -290,6 +290,32 @@ def check_site_block_detector():
     assert detect_site_block('<div>Đã hết lượt truy cập.</div>') is None
 
 
+def check_queue_outcome():
+    """download_queue._outcome: how a finished job maps to the queue item's status."""
+    from types import SimpleNamespace  # a plain object with the attributes we give it
+    from app.services import download_queue as dq
+
+    def dl(success=0, fail=0, cancel=False, blocked=None, limit=False):
+        """Fake finished downloader with only the attributes _outcome reads."""
+        return SimpleNamespace(_success_count=success, _fail_count=fail, _cancel_flag=cancel,
+                               _blocked=blocked, _limit_reached=limit)
+
+    assert dq._outcome(dl(5, 0)) == ('done', '5 downloaded, 0 failed')
+    assert dq._outcome(dl(3, 2))[0] == 'done'            # partial success is still done
+    assert dq._outcome(dl(0, 4))[0] == 'failed'          # nothing downloaded at all
+    assert dq._outcome(None) == ('done', 'Nothing new to download')  # update-full, no news
+    assert dq._outcome(dl(cancel=True))[0] == 'cancelled'
+    # Ban / every identity limited → back to the head of the queue (and pause).
+    assert dq._outcome(dl(blocked={'code': '1006'})) == ('requeue', 'IP banned by Cloudflare (error 1006)')
+    assert dq._outcome(dl(2, 0, limit=True))[0] == 'requeue'
+    # Server shutdown cancels the job, but it must survive for after the restart.
+    dq._stopping = True
+    try:
+        assert dq._outcome(dl(cancel=True))[0] == 'requeue'
+    finally:
+        dq._stopping = False
+
+
 if __name__ == "__main__":
     # Run every function whose name starts with "check_" (in definition order).
     checks = [f for name, f in list(globals().items()) if name.startswith("check_")]

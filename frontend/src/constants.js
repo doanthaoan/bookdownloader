@@ -66,6 +66,38 @@ export const webStatusColors = {
  */
 export const webStatusClass = (status) => webStatusColors[status] || 'bg-gray-100 text-gray-700';
 
+/** Badge classes per download-queue item status (`download_queue.status`). */
+export const queueStatusColors = {
+  queued: 'bg-blue-100 text-blue-700',
+  running: 'bg-indigo-100 text-indigo-700',
+  done: 'bg-green-100 text-green-700',
+  failed: 'bg-red-100 text-red-700',
+  cancelled: 'bg-gray-100 text-gray-600',
+};
+
+/** Human labels for download-queue actions (`download_queue.action`). */
+export const QUEUE_ACTION_LABELS = {
+  download: 'Download',
+  redownload: 'Re-download',
+  single: 'Single chapter',
+  update_full: 'Update & Download',
+};
+
+/**
+ * Short badge text for a book that has an open queue item, else null.
+ * Accepts either a queue item ({status, queue_position}) or a book progress
+ * response ({queue_status, queue_position}) - both name the position the same.
+ * @param {{status?: string, queue_status?: string, queue_position?: number}|null} q
+ * @returns {string|null}
+ */
+export const queueBadgeText = (q) => {
+  // `??` picks the first value that is not null/undefined.
+  const status = q?.status ?? q?.queue_status;
+  if (status === 'running') return 'Downloading';
+  if (status === 'queued') return `Queued #${q.queue_position}`;
+  return null;
+};
+
 /**
  * Is this a translated book (created by the Translate tool) rather than a
  * downloaded one? SQLite stores booleans as 0/1; Number() also accepts "1".

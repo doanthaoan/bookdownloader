@@ -20,7 +20,9 @@ from app.api.logs import router as logs_router
 from app.api.text_cleaning import router as text_cleaning_router
 from app.api.translate import router as translate_router
 from app.api.stats import router as stats_router
+from app.api.queue import router as queue_router
 from app.config import load_truyenwiki_config
+from app.services import download_queue
 from app.services.downloader import cancel_all_downloads
 from app.services.translator import cancel_all_translations
 
@@ -48,6 +50,7 @@ app.include_router(logs_router, prefix="/api/logs", tags=["Logs"])
 app.include_router(text_cleaning_router, prefix="/api/text-cleaning", tags=["Text Cleaning"])
 app.include_router(translate_router, prefix="/api/translate", tags=["Translate"])
 app.include_router(stats_router, prefix="/api/stats", tags=["Stats"])
+app.include_router(queue_router, prefix="/api/queue", tags=["Queue"])
 
 # TODO: `@app.on_event` is deprecated in recent FastAPI; migrate to a `lifespan`
 # async context manager passed to FastAPI(lifespan=...).
@@ -59,10 +62,13 @@ async def startup():
     `TRUYENWIKI` dict (see app/config.py) so services use the saved values
     instead of the hardcoded defaults.
 
-    Side effects: reads the DB; mutates the module-level TRUYENWIKI dict.
+    Side effects: reads the DB; mutates the module-level TRUYENWIKI dict;
+    starts the download-queue worker thread (requeues items left running).
     """
     load_truyenwiki_config()
     print("TRUYENWIKI config loaded from DB")
+    # The download queue's single worker thread (daemon, see download_queue.py).
+    download_queue.start_worker()
 
 @app.on_event("shutdown")
 async def shutdown():
@@ -74,6 +80,8 @@ async def shutdown():
     Side effects: sets cancel flags on active jobs (threads then quit Chrome).
     """
     print("Shutting down — cancelling all active downloads...")
+    # First: the queue takes no new item and keeps the running one for after restart.
+    download_queue.stop()
     cancel_all_downloads()
     cancel_all_translations()
 
