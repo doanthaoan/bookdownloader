@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.services.docx_exporter import (apply_paragraphs, apply_rules,  # noqa: E402
                                         collapse_blank_lines, diff_rules)
-from app.services.downloader import AccessLimitError, parse_chapter_html  # noqa: E402
+from app.services.downloader import (AccessLimitError, detect_site_block,  # noqa: E402
+                                     parse_chapter_html)
 from app.services.translator import Translator, TranslateTask, parse_raw_file  # noqa: E402
 
 
@@ -264,6 +265,29 @@ def check_same_title_books():
         assert db.get_book_by_url("https://x/truyen/b/")["id"] == b  # trailing "/" ignored
         assert db.get_book_by_url("https://x/truyen/z") is None
         db._get_connection().close()  # release the file so Windows can delete the temp dir
+
+
+def check_site_block_detector():
+    """detect_site_block: Cloudflare ban page (EN + VN) found; chapter pages never match."""
+    # Texts copied from DEV/CF-access-denied*.jpg; code and label in separate
+    # tags on purpose (the real markup may split them like this).
+    en = """<html><body><h1><span>Error</span> <span>1106</span></h1>
+            <span>Ray ID: a61f1e08fd9a0442 •</span><h2>Access denied</h2>
+            <p>The owner of this website (wikicv.org) has banned your IP address
+            (2405:4802:93ae:2820:e08f:7709:a648:1728).</p>
+            <p>Cloudflare Ray ID: <strong>a61f1e08fd9a0442</strong></p></body></html>"""
+    assert detect_site_block(en) == {'code': '1106', 'ray_id': 'a61f1e08fd9a0442',
+                                     'ip': '2405:4802:93ae:2820:e08f:7709:a648:1728'}
+    vn = """<h1>Lỗi 1006</h1><span>Mã định danh Ray: a60769a159c4dd9a • 2026-11-26 08:09:43 UTC</span>
+            <h2>Quyền truy cập bị từ chối</h2>
+            <p>Chủ sở hữu trang web này (wikicv.org) đã chặn địa chỉ IP của bạn (113.163.232.11).</p>"""
+    assert detect_site_block(vn) == {'code': '1006', 'ray_id': 'a60769a159c4dd9a', 'ip': '113.163.232.11'}
+    # A chapter whose text quotes the ban page is still a chapter.
+    chapter = f'<div class="content-body-wrapper"><p>{vn}</p></div>'
+    assert detect_site_block(chapter) is None
+    # Other pages: plain chapter-less page, access-limit notice.
+    assert detect_site_block("<p>Ray of light, Error 1006</p>") is None
+    assert detect_site_block('<div>Đã hết lượt truy cập.</div>') is None
 
 
 if __name__ == "__main__":

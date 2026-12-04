@@ -12,6 +12,19 @@ All notable changes to this project are documented here.
 
 ---
 
+## [1.12.0] — 2026-12-04
+
+### Added
+
+- **Cloudflare IP-ban detection** (Phase 4A). The "Error 1006/1106 — Access denied / Quyền truy cập bị từ chối" page is recognised (`downloader.detect_site_block`). The download stops at once: the book becomes `paused`, the chapter stays `pending` (not `failed`), and no identity switch is tried (the ban is per IP).
+  - Request log status `blocked` (new "Blocked (IP ban)" card on Statistics).
+  - New table `site_block_events` (start, last seen, end, code, Ray ID, IP), so the daily reset moment can be learned later. The episode is closed by the next successful chapter.
+  - The first ban page of each day is saved to `logs/cf_block_<date>.html` so the detection can be checked against the real HTML.
+
+### Fixed
+
+- **A Cloudflare ban marked every remaining chapter `failed`** and kept requesting the site while banned (each chapter waited out the page timeout).
+
 ## [1.11.0] — 2026-12-02
 
 ### Added

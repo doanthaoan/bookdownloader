@@ -314,10 +314,12 @@ const Statistics = () => {
       </section>
 
       {/* Summary cards. `??` (nullish coalescing) only falls back on null/undefined, so a real 0 is shown. */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
         {statCard('Total requests', summary?.total ?? '—')}
         {statCard('Success', byStatus.success ?? 0, 'text-green-600')}
         {statCard('Failed', byStatus.failed ?? 0, 'text-red-600')}
+        {/* 'blocked' = Cloudflare banned the IP (downloader.detect_site_block). */}
+        {statCard('Blocked (IP ban)', byStatus.blocked ?? 0, 'text-red-800')}
         {statCard('Current mode', summary ? (SESSION_LABELS[summary.session_mode] || summary.session_mode) : '—', 'text-indigo-600')}
       </div>
 

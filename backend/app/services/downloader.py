@@ -20,6 +20,9 @@ How a download works (big picture):
    same Chrome (login.login_with_password); one whose login fails is skipped.
    When every identity is used up it stops ('paused') or waits and starts
    over, depending on the `access_limit_action` setting.
+   When Cloudflare bans the IP ("Error 1006/1106 — Access denied"), the job
+   stops at once (SiteBlockedError, book → 'paused', chapter stays 'pending')
+   and the ban is recorded in `site_block_events`.
 4. At the end the book status is updated. No DOCX is written here: the user
    reviews/corrects the book first and exports it on demand (Export button →
    `POST /api/books/{id}/export-corrected`).
@@ -72,6 +75,69 @@ class AccessLimitError(Exception):
     Deliberately NOT a ValueError: callers treat it as "switch identity and
     retry", not as "this chapter is broken".
     """
+
+
+class SiteBlockedError(Exception):
+    """Cloudflare banned our IP ("Error 1006/1106 — Access denied").
+
+    Unlike AccessLimitError, switching identity does not help (the ban is per
+    IP, until a fixed moment of the day), so the whole job stops at once and
+    the chapter stays 'pending'.
+
+    Attributes:
+        info: the dict from detect_site_block() ({'code', 'ray_id', 'ip'}).
+    """
+
+    def __init__(self, info: dict):
+        # super().__init__(msg) stores the message, so str(err) prints it.
+        super().__init__(f"IP banned by Cloudflare (error {info.get('code')}, Ray {info.get('ray_id')})")
+        self.info = info
+
+
+# Cloudflare "Access denied" page, seen in English and Vietnamese
+# (screenshots in DEV/CF-access-denied*.jpg):
+#   "Error 1106 · Ray ID: a61f1e08fd9a0442 · Access denied ·
+#    The owner of this website (wikicv.org) has banned your IP address (2405:...)."
+#   "Lỗi 1006 · Mã định danh Ray: a60769a159c4dd9a · Quyền truy cập bị từ chối ·
+#    Chủ sở hữu trang web này (wikicv.org) đã chặn địa chỉ IP của bạn (113.163.232.11)."
+# `(?:...)` is a non-capturing group (alternatives without creating a group);
+# `(\d{4})` captures the 4-digit code. `\s*:?\s*` = optional colon and spaces.
+CF_ERROR_RE = re.compile(r'(?:Error|Lỗi)\s+(\d{4})')
+CF_RAY_RE = re.compile(r'Ray(?:\s+ID)?\s*:?\s*([0-9a-f]{16})')
+# The IP is shown in parentheses: IPv4 digits/dots or IPv6 hex/colons.
+CF_IP_RE = re.compile(r'\(([0-9a-fA-F:.]{7,})\)')
+CF_DENIED_MARKERS = ("Access denied", "banned your IP", "Quyền truy cập bị từ chối", "đã chặn địa chỉ IP")
+
+
+def detect_site_block(html: str) -> dict | None:
+    """Recognise Cloudflare's "IP banned" error page.
+
+    Args:
+        html: the page source of whatever the browser shows now.
+
+    Returns:
+        {'code': '1006', 'ray_id': 'a607...', 'ip': '113.163.232.11'} when the
+        page is the ban page (any value may be None if not found), else None.
+
+    A real chapter page always has `content-body-wrapper`, so it is never
+    reported as a ban even if the chapter text mentions "Error 1006".
+    Pure function (no browser/DB) so tests/test_render.py can check it.
+    """
+    # Cheap substring checks first, so normal pages skip the HTML parse.
+    if 'content-body-wrapper' in html or 'Ray' not in html:
+        return None
+    # get_text(" ") joins text nodes with spaces: the code and "Error" may sit in
+    # different tags (<span>Error</span><span>1006</span>). split()/join
+    # collapses every whitespace run to one space so the regexes stay simple.
+    text = " ".join(BeautifulSoup(html, 'html.parser').get_text(" ").split())
+    code = CF_ERROR_RE.search(text)
+    if not code or not any(m in text for m in CF_DENIED_MARKERS):
+        return None
+    ray, ip = CF_RAY_RE.search(text), CF_IP_RE.search(text)
+    # `m.group(1) if m else None`: the captured text, or None when no match.
+    return {'code': code.group(1),
+            'ray_id': ray.group(1) if ray else None,
+            'ip': ip.group(1) if ip else None}
 
 # ---------------------------------------------------------------------------
 # Active-download registry
@@ -285,6 +351,12 @@ class TruyenWikiDownloader:
         self.limit_wait_minutes = int(self.db.get_setting('access_limit_wait_minutes') or '60')
         self._limit_reached = False   # True once every identity is used up and we stop
         self._waiting_until = None    # epoch seconds while waiting for the quota to reset
+        # detect_site_block() info once Cloudflare banned the IP (job stops), else None.
+        # TODO: Phase 4E — the queue reads this to wait for the ban to end and resume.
+        self._blocked = None
+        # False until the first successful chapter of this job closed any open
+        # ban record (see _process_batch), so it is done once, not per chapter.
+        self._ban_end_checked = False
 
         # Timing settings (strings in the DB → converted to int).
         self.page_load_timeout = int(self.db.get_setting('page_load_timeout') or '15')
@@ -551,6 +623,11 @@ class TruyenWikiDownloader:
             duration_ms = int((time.time() - t0) * 1000)
         except Exception as e:
             duration_ms = int((time.time() - t0) * 1000)
+            # The ban page has neither the chapter nor the limit notice, so the
+            # wait times out and lands here (one page_load_timeout per ban —
+            # cheap, the job stops right after). Check it BEFORE counting a
+            # normal failure.
+            self._raise_if_blocked(full_url, chapter, duration_ms)
             self.db.log_request("chapter", "failed", session_type=self.session_type,
                                 domain=self.domain_host, url=full_url, book_id=self.book_id,
                                 chapter_id=chapter["id"], error=str(e), duration_ms=duration_ms)
@@ -584,6 +661,41 @@ class TruyenWikiDownloader:
 
         return title_text, full_url
 
+    def _raise_if_blocked(self, full_url: str, chapter: dict, duration_ms: int):
+        """Raise SiteBlockedError if the browser shows Cloudflare's IP-ban page.
+
+        Args:
+            full_url: chapter URL that was requested (for the request log).
+            chapter: the chapter row being downloaded.
+            duration_ms: page-load time so far (for the request log).
+
+        Returns:
+            None when the page is not the ban page (the caller carries on).
+
+        Side effects on a ban: request_logs row with status 'blocked',
+        site_block_events row opened (or its last_seen_at refreshed), and the
+        page source saved ONCE per day to logs/cf_block_<YYYY-MM-DD>.html so the
+        detection markers can be checked against the real HTML.
+        """
+        try:
+            html = self.driver.page_source
+        except Exception:
+            return  # browser dead: let the caller's normal error handling run
+        info = detect_site_block(html)
+        if not info:
+            return
+        self.db.log_request("chapter", "blocked", session_type=self.session_type,
+                            domain=self.domain_host, url=full_url, book_id=self.book_id,
+                            chapter_id=chapter["id"], duration_ms=duration_ms,
+                            error=f"Cloudflare error {info['code']} (IP {info['ip']})",
+                            detail=info['ray_id'])
+        self.db.record_site_block('cf_ban', code=info['code'], ray_id=info['ray_id'], ip=info['ip'])
+        sample = logs_dir() / f"cf_block_{time.strftime('%Y-%m-%d')}.html"
+        if not sample.exists():
+            # Path.write_text opens, writes and closes the file in one call.
+            sample.write_text(html, encoding='utf-8')
+        raise SiteBlockedError(info)
+
     def _process_batch(self, chapters: list, log_tag: str = "") -> tuple:
         """Download a list of chapters one by one (shared by all run modes).
 
@@ -599,6 +711,8 @@ class TruyenWikiDownloader:
         the chapter stays as it was, the next identity is used and the SAME
         chapter is retried; when no identity is left, `_wait_for_limit_reset`
         either waits and starts over, or sets `_limit_reached` and the loop stops.
+        A Cloudflare IP ban sets `_blocked` and stops the loop at once (the
+        chapter is not marked failed, no identity switch).
         Each chapter is saved to the DB as soon as it is downloaded, so a crash
         mid-loop loses nothing already fetched. No DOCX is written here.
         """
@@ -625,6 +739,19 @@ class TruyenWikiDownloader:
                     self.db.update_chapter_status(chapter_id=chapter['id'], status='completed')
                     self._success_count += 1
                     print(f"{Fore.GREEN}Success: {Fore.WHITE}{title} ({index}/{len(chapters)})")
+                    if not self._ban_end_checked:
+                        # A chapter loaded → any recorded ban is over. ended_at
+                        # is only an upper bound of the real reset moment
+                        # (TODO: Phase 4E probes the site to narrow it down).
+                        self.db.end_site_block('cf_ban')
+                        self._ban_end_checked = True
+                except SiteBlockedError as e:
+                    # Per-IP ban: other identities would be banned too, so no
+                    # rotation and no retry. The chapter stays as it was
+                    # (NOT 'failed'), so the next run picks it up again.
+                    self._blocked = e.info
+                    self.log_event(self.failure_log, f"{log_tag}{chapter['chapter_url']} | {e}")
+                    print(f"{Fore.RED}{e} — stopping the download.")
                 except AccessLimitError:
                     label = self._identities[self._identity_idx]['label']
                     self.log_event(self.failure_log,
@@ -648,6 +775,9 @@ class TruyenWikiDownloader:
             if self._limit_reached:
                 print(f"{Fore.YELLOW}Every access identity is limited — stopping.")
                 self.log_event(self.success_log, f"{log_tag}ACCESS LIMIT REACHED — stopped")
+                break
+            if self._blocked:
+                self.log_event(self.success_log, f"{log_tag}IP BANNED BY CLOUDFLARE — stopped")
                 break
 
             # Be gentle with the server; no pause after the last chapter.
@@ -721,7 +851,7 @@ class TruyenWikiDownloader:
 
             if cancelled:
                 new_status = 'cancelled'
-            elif limited or self._limit_reached:
+            elif limited or self._limit_reached or self._blocked:
                 # Unfinished chapters stay 'pending'; Download resumes from them.
                 new_status = 'paused'
             elif fail == 0:

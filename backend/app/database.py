@@ -318,6 +318,24 @@ class NovelDatabase:
             )
         """)
 
+        # Site blocks (Phase 4A/4E): one row per ban/quota episode. kind =
+        # 'cf_ban' (Cloudflare banned the IP) or 'quota' (planned, 4E). The real
+        # reset moment lies between last_seen_at (block still there) and
+        # ended_at (site worked again) — logged to learn the daily reset time.
+        # Times are LOCAL 'YYYY-MM-DD HH:MM:SS' strings, like request_logs.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS site_block_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                ended_at TEXT,
+                code TEXT,
+                ray_id TEXT,
+                ip TEXT
+            )
+        """)
+
         # Seed defaults if table is empty (so deleting all rules on purpose
         # brings the defaults back on the next restart).
         # fetchone()[0] = first column of the single result row.
@@ -1080,7 +1098,8 @@ class NovelDatabase:
 
         request_type: chapter, book_page, chapter_list, cover_image,
                       book_added, book_download, translate_api, translate_web.
-        status: success / failed. Timestamps are stored in LOCAL time so the
+        status: success / failed, plus for chapters 'limited' (identity quota
+        used up) and 'blocked' (Cloudflare IP ban). Timestamps are stored in LOCAL time so the
         daily grouping ("today") lines up with the user's clock.
         (That is why created_at is passed explicitly: SQLite's
         CURRENT_TIMESTAMP default is UTC.)
@@ -1101,6 +1120,42 @@ class NovelDatabase:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), request_type, status,
               session_type, domain, url, book_id, chapter_id, detail, error, duration_ms))
+        conn.commit()
+
+    def record_site_block(self, kind: str, code: str = None, ray_id: str = None, ip: str = None):
+        """Record that the site is blocking us right now.
+
+        Args:
+            kind: 'cf_ban' (Cloudflare IP ban) or 'quota'.
+            code, ray_id, ip: details from the block page (stored as given).
+
+        Side effects: if an episode of this kind is still open (ended_at NULL),
+        only its last_seen_at (and latest details) is updated; otherwise a new
+        row is inserted. Commits.
+        """
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = self._get_connection()
+        # cursor.rowcount = number of rows the UPDATE changed (0 = no open episode).
+        cur = conn.execute("""
+            UPDATE site_block_events SET last_seen_at = ?, code = ?, ray_id = ?, ip = ?
+            WHERE kind = ? AND ended_at IS NULL
+        """, (now, code, ray_id, ip, kind))
+        if cur.rowcount == 0:
+            conn.execute("""
+                INSERT INTO site_block_events (kind, started_at, last_seen_at, code, ray_id, ip)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (kind, now, now, code, ray_id, ip))
+        conn.commit()
+
+    def end_site_block(self, kind: str):
+        """Close the open block episode of `kind` (the site works again).
+
+        Side effects: sets ended_at = now on the open row, if any. Commits.
+        No-op when nothing is open (the usual case).
+        """
+        conn = self._get_connection()
+        conn.execute("UPDATE site_block_events SET ended_at = ? WHERE kind = ? AND ended_at IS NULL",
+                     (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), kind))
         conn.commit()
 
     def _build_log_filter(self, start=None, end=None, request_type=None, status=None,
