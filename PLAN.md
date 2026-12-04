@@ -134,11 +134,13 @@ Every step below leaves the app runnable. Ship each sub-phase separately (`ship`
 - Shared in `constants.js`: `queueStatusColors`, `QUEUE_ACTION_LABELS`, `queueBadgeText()`.
 - [ ] **Check on the real app** (owner): queue 2–3 books (Book Details / BookList ⬇ / Updates "Queue all") → the Queue page shows them in order, the running one with live progress; Top/↑/↓ reorder; Cancel on a queued one → `cancelled`; Book Details of a queued book → "In the download queue: #n" + "Remove from Queue".
 
-### 4D — Pacing (chapter limiter + human jitter) — S
-- [ ] **S** `downloader.py`: one module-level chapter pacer (`threading.Lock` + `next_allowed` time). `pace_chapter()` reserves the next slot (`max(now, next_allowed)`, then `+= uniform(delay_min, delay_max)`), releases the lock, then sleeps until the slot. It replaces the per-job `time.sleep(randint(delay_min, delay_max))`. With one worker this mainly removes the burst when one queued book ends and the next one starts (the pacing carries over between jobs), and it also covers the Text Cleaning test fetch. Decide on `BETWEEN_CHAPTER_PAUSE`: fold it into the pacer or turn it into a setting.
-- [ ] **S** Jitter, NOT counted by the pacer: `extractor.scrape_book_info` fixed `sleep(3)` → `uniform(2, 5)`; `_click_page_toward` adds `uniform(1.5, 4)` before each pagination click; identity logins stay as is.
-- [ ] **S** Self-check in `tests/` for the pacer's slot logic with a fake clock (slots spaced ≥ delay_min, monotonic, carries over across "jobs").
-- Check: tests pass; one download's request timing (Statistics/request_logs) matches today's.
+### 4D — Simple chapter delay + human jitter — S — ✅ v1.14.1
+Measured before the change (last 3,000 chapters in `request_logs`): the real gap between two chapter requests was **6–11 s, median 8 s** (setting 4–6 s + a hidden extra 2–4 s pause + ~0.5 s load/save). That is the rate known to be safe.
+- [x] **S** One sleep per chapter: `random.uniform(delay_min, delay_max)` (floats, not whole seconds). `BETWEEN_CHAPTER_PAUSE` removed. Code defaults 6 / 10; settings read with `float()`.
+- [x] **S** One-time migration: saved delay exactly 4 / 6 → 6 / 10 (= old setting + removed pause, same real rate). Values you chose yourself are left alone. Settings hint: "Seconds between two chapter requests".
+- [x] **S** Jitter, not tied to the chapter delay: book info `sleep(3)` → `uniform(2, 5)`; `uniform(1.5, 4)` before each pagination click.
+- Decided against: the slot pacer (Lock + next-allowed time). With one book at a time it adds little over the plain sleep and is harder to read. Build it only if parallel downloads come back (see "Later" below).
+- [ ] **Check on the real app** (owner): after a day of downloading, the request-log gaps should still have a median of ~8 s (ask Claude to measure, same query as above).
 
 ### 4E — Auto-resume after a ban / quota + learn the reset moment — M
 - [ ] **M** Worker: when a job ends with `SiteBlockedError`, the item goes back to `queued` at the head, the queue state becomes `blocked`, and the worker sleeps until the next probe.
@@ -147,7 +149,12 @@ Every step below leaves the app runnable. Ship each sub-phase separately (`ship`
 - [ ] **S** Quota in queue mode: the existing identity rotation ALWAYS runs first (guest → primary → extra accounts, `_next_identity`, unchanged). Only when every identity hit "Đã hết lượt truy cập" (`_limit_reached`) does the queue stop: the next book would hit the same quota → treat it the same way (item back to the head, kind `quota`, wait `access_limit_wait_minutes` or the learned quota reset, then retry). Same `site_block_events` log.
 - [ ] **S** Estimate: `estimate_reset(events)` (pure function) = typical time-of-day of the reset window, e.g. the median of the midpoints between `last_seen_at` and `ended_at`; None with no data. Add a test with sample events.
 - [ ] **S** UI: block-history table (start, reset window, duration, code) + "Estimated reset ≈ 07:00 (n samples)" on the Queue page (or Statistics).
+- [ ] **S** Frequent-ban advice: when `site_block_events` has ≥ 2 `cf_ban` episodes in the last 7 days, the Queue banner adds "Bans are getting frequent: raise the chapter delay (Settings) or enable reading breaks".
 - Check: simulate with a fake `detect_site_block` hit → the queue pauses, probes, resumes; the test for `estimate_reset` passes.
+
+Later — only when needed:
+- [ ] **S** **Reading breaks** — when bans become frequent (4E advice): every random 15–30 chapters, one long pause of 30–90 s, in the plain `_process_batch` loop (a counter + one sleep; setting, default off).
+- [ ] **M** **Slot pacer** (`threading.Lock` + next-allowed time, start-to-start gaps shared by all jobs) — only if parallel downloads ever come back.
 
 Skipped on purpose: parallel workers (one book at a time by choice), a global adaptive backoff (a ban is not lifted by slowing down), per-job Chrome reuse (each job opens/closes its own Chrome as today).
 

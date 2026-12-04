@@ -23,8 +23,9 @@ const TRANSLATE_KEYS = ['translate_source_path', 'translate_api_endpoint', 'tran
 const LIMIT_KEYS = ['chapter_limit_session', 'chapter_limit_nonsession'];
 /** Extra hint shown under specific Download Settings rows. */
 const DOWNLOAD_HINTS = {
-  download_delay_min: 'The downloader also adds a fixed 2–4 s pause between chapters.',
-  download_delay_max: 'The downloader also adds a fixed 2–4 s pause between chapters.',
+  // The only pause per chapter (Phase 4D); a random value between min and max.
+  download_delay_min: 'Seconds between two chapter requests (random between min and max). 6–10 s ≈ the rate known to be safe.',
+  download_delay_max: 'Seconds between two chapter requests (random between min and max). 6–10 s ≈ the rate known to be safe.',
 };
 
 /**

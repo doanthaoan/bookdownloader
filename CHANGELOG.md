@@ -12,6 +12,14 @@ All notable changes to this project are documented here.
 
 ---
 
+## [1.14.1] — 2026-12-05
+
+### Changed
+
+- **One honest chapter delay** (Phase 4D). The downloader used to sleep the configured delay AND a hidden extra 2–4 s per chapter, so "4–6 s" really meant 6–11 s (median 8 s, measured over 3,000 chapters). The extra pause is gone. The delay setting is now the only pause, a random value between min and max (fractions allowed, e.g. 7.4 s).
+  - A saved delay of exactly 4–6 s is migrated once to **6–10 s**, so the real request rate stays the same. New default 6–10 s.
+- Book-info pages wait a random 2–5 s (was a fixed 3 s), and chapter-list pagination pauses a random 1.5–4 s before each click, so the pattern looks more human.
+
 ## [1.14.0] — 2026-12-05
 
 ### Added

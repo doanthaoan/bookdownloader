@@ -14,6 +14,7 @@ rows, and the content already downloaded into them, are never deleted.
 """
 
 import os
+import random
 import time
 from urllib.parse import urlparse
 
@@ -192,7 +193,9 @@ class ChapterListExtractor:
         t0 = time.time()
         try:
             load_page(self.driver, book_url)
-            time.sleep(3)  # give the page's JavaScript time to fill in the content
+            # Give the page's JavaScript time to fill in the content; random
+            # (2–5 s, float) instead of a fixed 3 s so it looks less like a bot.
+            time.sleep(random.uniform(2, 5))
             soup = BeautifulSoup(self.driver.page_source, 'html.parser')
 
             # --- Cover image --- (CSS selector: <img> inside <div class="cover-wrapper">)
@@ -346,6 +349,9 @@ class ChapterListExtractor:
         except NoSuchElementException:
             old_first = None
 
+        # Human-like pause before the click (a person looks at the list first).
+        # Not rate-limited by the site, so it is NOT the chapter delay setting.
+        time.sleep(random.uniform(1.5, 4))
         print(f"📄 Loading chapter page (start={best})...")
         starts[best].click()
         if old_first is None:

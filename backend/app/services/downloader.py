@@ -56,13 +56,6 @@ from app.services.text_cleaner import TextCleaner
 # autoreset=True resets the colour after every print().
 init(autoreset=True)
 
-# Extra pause (seconds, random in this range) between two chapters, ON TOP of
-# the configurable `download_delay_min/max` that is waited after each page load.
-# Kept on purpose so the request rate stays the same as before (being gentle
-# with the site protects the account from rate limits).
-# TODO: make this a setting (e.g. `download_pause_min/max`) if you want to tune it from the UI.
-BETWEEN_CHAPTER_PAUSE = (2, 4)
-
 # Text the site shows instead of the chapter when the current identity (guest
 # or account) has used up its access quota:
 #   <div style="margin-top: 2rem; text-align: center">Đã hết lượt truy cập.</div>
@@ -360,8 +353,11 @@ class TruyenWikiDownloader:
 
         # Timing settings (strings in the DB → converted to int).
         self.page_load_timeout = int(self.db.get_setting('page_load_timeout') or '15')
-        self.delay_min = int(self.db.get_setting('download_delay_min') or '4')
-        self.delay_max = int(self.db.get_setting('download_delay_max') or '6')
+        # The ONLY pause between two chapter requests (Phase 4D removed the old
+        # extra 2–4 s pause). 6–10 s = the rate measured as safe (median ~8 s).
+        # float() so values like "6.5" work too.
+        self.delay_min = float(self.db.get_setting('download_delay_min') or '6')
+        self.delay_max = float(self.db.get_setting('download_delay_max') or '10')
 
         # Log paths. logs_dir() returns an absolute Path object;
         # `Path / "name"` joins a file name onto the folder.
@@ -633,8 +629,11 @@ class TruyenWikiDownloader:
                                 chapter_id=chapter["id"], error=str(e), duration_ms=duration_ms)
             raise  # bare `raise` re-raises the same exception to the caller
 
-        # Anti-bot cooldown: random delay from DB settings (randint includes both ends).
-        time.sleep(random.randint(self.delay_min, self.delay_max))
+        # Anti-bot cooldown, the one pause per chapter: a random float in
+        # [delay_min, delay_max] (e.g. 7.43 s; randint only gave whole seconds).
+        # Page load + parse/save add ~0.5 s, so the site sees ≈ this gap.
+        # TODO: PLAN.md "reading breaks" — an occasional long pause, if bans get frequent.
+        time.sleep(random.uniform(self.delay_min, self.delay_max))
 
         # --- Parse + clean the rendered HTML (shared with the Text Cleaning test) ---
         try:
@@ -779,11 +778,6 @@ class TruyenWikiDownloader:
             if self._blocked:
                 self.log_event(self.success_log, f"{log_tag}IP BANNED BY CLOUDFLARE — stopped")
                 break
-
-            # Be gentle with the server; no pause after the last chapter.
-            if index < len(chapters):
-                # `*BETWEEN_CHAPTER_PAUSE` unpacks the tuple into two arguments.
-                time.sleep(random.randint(*BETWEEN_CHAPTER_PAUSE))
 
         # `or self._cancel_flag`: a cancel during the limit wait on the LAST
         # chapter never reaches the check at the top of the loop.

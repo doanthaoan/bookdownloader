@@ -356,6 +356,20 @@ class NovelDatabase:
             )
         """)
 
+        # Phase 4D: the downloader's hidden extra 2–4 s pause per chapter was
+        # removed, so the old default delay 4–6 s becomes 6–10 s (= 4+2 .. 6+4)
+        # to keep the same real request rate. Only the exact old defaults are
+        # changed (a value you chose yourself is kept), and after this runs
+        # once they are no longer 4/6, so re-running it is a no-op.
+        # dict(rows): each row is a (key, value) pair → {'download_delay_min': '4', ...}.
+        delays = dict(conn.execute("""SELECT key, value FROM application_settings
+            WHERE key IN ('download_delay_min', 'download_delay_max')""").fetchall())
+        if delays == {'download_delay_min': '4', 'download_delay_max': '6'}:
+            conn.execute("UPDATE application_settings SET value = '6' WHERE key = 'download_delay_min'")
+            conn.execute("UPDATE application_settings SET value = '10' WHERE key = 'download_delay_max'")
+            conn.commit()
+            logger.info("Migrated download delay 4–6 s → 6–10 s (extra pause removed)")
+
         # Seed defaults if table is empty (so deleting all rules on purpose
         # brings the defaults back on the next restart).
         # fetchone()[0] = first column of the single result row.
