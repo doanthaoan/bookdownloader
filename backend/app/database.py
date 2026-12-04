@@ -1192,6 +1192,24 @@ class NovelDatabase:
                      (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), kind))
         conn.commit()
 
+    def get_block_events(self, kind: str = None, limit: int = 100) -> list:
+        """Recent block episodes, newest first.
+
+        Args:
+            kind: 'cf_ban' / 'quota' to filter, None = both.
+            limit: maximum rows.
+
+        Returns:
+            list of dicts with the site_block_events columns.
+        """
+        sql, params = "SELECT * FROM site_block_events", []
+        if kind:
+            sql += " WHERE kind = ?"
+            params.append(kind)
+        sql += " ORDER BY started_at DESC LIMIT ?"
+        params.append(limit)
+        return [dict(r) for r in self._get_connection().execute(sql, params).fetchall()]
+
     # === DOWNLOAD QUEUE (Phase 4B, used by services/download_queue.py) ===
     # Item status: queued → running → done | failed | cancelled.
 

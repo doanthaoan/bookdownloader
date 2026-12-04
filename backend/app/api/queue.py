@@ -22,7 +22,10 @@ db = get_database()
 def get_queue():
     """GET /api/queue -- the queue for the Queue page.
 
-    Response: ``{"paused": bool, "pause_reason": str, "items": [...]}``.
+    Response: ``{"paused", "pause_reason", "wait_kind" ('' | 'cf_ban' | 'quota'),
+    "next_check_at", "estimates": {"cf_ban"|"quota": {"time": "HH:MM",
+    "samples"} | None}, "frequent_bans": bool, "block_events": [...20 newest],
+    "items": [...]}`` (queue-wide fields from download_queue.queue_state).
     items = running first, then queued (in run order), then the 50 most
     recently finished. Each item has the download_queue columns, plus
     ``book_title``, ``params`` decoded to a dict, ``queue_position`` (queued
@@ -37,9 +40,8 @@ def get_queue():
             pos += 1  # list_queue returns queued items in run order
             item['queue_position'] = pos
         item['progress'] = get_download_progress(item['book_id']) if item['status'] == 'running' else None
-    return {"paused": download_queue.is_paused(),
-            "pause_reason": db.get_setting('queue_pause_reason') or '',
-            "items": items}
+    # `{**a, "k": v}` = copy of dict a plus one more key.
+    return {**download_queue.queue_state(), "items": items}
 
 
 @router.post("/{item_id}/cancel")
@@ -93,6 +95,6 @@ def pause_queue():
 
 @router.post("/resume")
 def resume_queue():
-    """POST /api/queue/resume -- start taking items again (also after a ban / daily limit)."""
+    """POST /api/queue/resume -- start taking items now (also ends an automatic ban / daily-limit wait)."""
     download_queue.resume()
     return {"message": "Queue resumed."}

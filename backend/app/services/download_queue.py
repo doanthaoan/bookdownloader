@@ -33,13 +33,30 @@ Item status: queued → running → done | failed | cancelled. An item whose job
 was stopped by a Cloudflare ban or by every identity hitting the daily limit
 goes BACK to 'queued' (keeps its place at the head) and the queue is PAUSED,
 because the next book would be blocked the same way.
-TODO: Phase 4E — resume automatically when the ban/quota resets (now: Resume button).
+
+Auto-resume (Phase 4E): such a pause is a "wait" (setting `queue_wait_kind` =
+'cf_ban' or 'quota', `queue_next_check_at` = when to look again). The worker
+checks at that time:
+  - cf_ban: one plain HTTP request to the site's home page (no Chrome). Still
+    the ban page → record it, schedule the next check. Anything else → the
+    ban is over: close the episode and resume.
+  - quota: no cheap check exists (it needs a chapter fetch per identity), so
+    the queue simply resumes and the job tries again (identities are rotated
+    again; if all are still limited the queue waits again).
+Each episode is logged in `site_block_events`; estimate_reset() learns the
+usual reset time of day from them, and next_check_time() checks more often
+around that time (so the logged reset window gets narrow).
+All of this is stored in settings/DB, so a wait continues after a restart.
 """
 
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
+from statistics import median
 
+import requests
+
+from app.config import TRUYENWIKI, get_user_agent
 from app.database import get_database
 from app.services import downloader
 from app.services.extractor import ChapterListExtractor
@@ -55,6 +72,21 @@ ACTIONS = {
 # The worker re-checks the DB at least this often even without a wake-up
 # (safety net, e.g. after a DB error). Seconds.
 IDLE_RECHECK_SECONDS = 30
+
+# Auto-resume timing (minutes). The regular gap between checks comes from
+# settings: `block_probe_minutes` (cf_ban, default 30) and
+# `access_limit_wait_minutes` (quota, default 60). Around the estimated reset
+# time (from WINDOW_BEFORE before it to WINDOW_AFTER after it) the queue
+# checks every FAST_CHECK minutes instead.
+WINDOW_BEFORE = 30
+WINDOW_AFTER = 60
+FAST_CHECK = {'cf_ban': 5, 'quota': 15}  # quota retries cost real chapter requests → slower
+# A reset window wider than this is not used for the estimate (e.g. an
+# episode only closed days later by the next manual download). Minutes.
+MAX_SAMPLE_WINDOW = 120
+# Two or more bans within this many days → advise a slower download.
+FREQUENT_BAN_DAYS = 7
+TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 _lock = threading.Lock()
 _wake = threading.Event()
@@ -94,22 +126,192 @@ def is_paused() -> bool:
     return get_database().get_setting('queue_paused') == '1'
 
 
-def pause(reason: str = 'Paused by user'):
+def pause(reason: str = 'Paused by user', wait_kind: str = '', next_check: datetime = None):
     """Stop starting new items. The running item (if any) continues.
 
-    Side effects: writes settings `queue_paused` and `queue_pause_reason`.
+    Args:
+        reason: shown on the Queue page.
+        wait_kind: '' = manual pause (stays until Resume); 'cf_ban' / 'quota'
+            = automatic wait, the worker checks again at `next_check`.
+        next_check: when to check (only with a wait_kind).
+
+    Side effects: writes settings `queue_paused`, `queue_pause_reason`,
+    `queue_wait_kind`, `queue_next_check_at`.
     """
     db = get_database()
     db.update_setting('queue_paused', '1')
     db.update_setting('queue_pause_reason', reason)
+    db.update_setting('queue_wait_kind', wait_kind)
+    db.update_setting('queue_next_check_at', next_check.strftime(TIME_FMT) if next_check else '')
 
 
 def resume():
-    """Start taking items again and wake the worker at once."""
+    """Start taking items again (also ends an automatic wait) and wake the worker."""
     db = get_database()
     db.update_setting('queue_paused', '0')
     db.update_setting('queue_pause_reason', '')
+    db.update_setting('queue_wait_kind', '')
+    db.update_setting('queue_next_check_at', '')
     _wake.set()
+
+
+def queue_state() -> dict:
+    """Queue-wide state for GET /api/queue.
+
+    Returns:
+        {'paused', 'pause_reason', 'wait_kind' ('' | 'cf_ban' | 'quota'),
+         'next_check_at' (str or ''), 'estimates': {kind: {'time': 'HH:MM',
+         'samples': n} or None}, 'frequent_bans': bool, 'block_events': [...]}.
+    """
+    db = get_database()
+    events = db.get_block_events(limit=200)
+    estimates = {}
+    for kind in ('cf_ban', 'quota'):
+        est = estimate_reset([e for e in events if e['kind'] == kind])
+        # divmod(a, b) = (a // b, a % b): minutes of the day → hours, minutes.
+        estimates[kind] = {'time': '%02d:%02d' % divmod(est[0], 60), 'samples': est[1]} if est else None
+    week_ago = (datetime.now() - timedelta(days=FREQUENT_BAN_DAYS)).strftime(TIME_FMT)
+    recent_bans = sum(1 for e in events if e['kind'] == 'cf_ban' and e['started_at'] >= week_ago)
+    return {
+        'paused': is_paused(),
+        'pause_reason': db.get_setting('queue_pause_reason') or '',
+        'wait_kind': db.get_setting('queue_wait_kind') or '',
+        'next_check_at': db.get_setting('queue_next_check_at') or '',
+        'estimates': estimates,
+        'frequent_bans': recent_bans >= 2,
+        'block_events': events[:20],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reset-time learning + check schedule (pure functions, tested in tests/)
+# ---------------------------------------------------------------------------
+
+def estimate_reset(events: list) -> tuple | None:
+    """Estimate the usual time of day when a block ends.
+
+    The real reset of an episode lies between `last_seen_at` (still blocked)
+    and `ended_at` (working again); we take the middle of that window.
+
+    Args:
+        events: site_block_events rows (dicts) of ONE kind.
+
+    Returns:
+        (minutes_since_midnight, samples) — the median over the usable
+        episodes (ended, window <= MAX_SAMPLE_WINDOW) — or None without data.
+
+    ponytail: plain median of time-of-day, wrong if resets straddle midnight
+    (23:50 and 00:10 → noon). Use a circular mean if that ever happens.
+    """
+    mids = []
+    for e in events:
+        if not e.get('ended_at'):
+            continue
+        seen = datetime.strptime(e['last_seen_at'], TIME_FMT)
+        ended = datetime.strptime(e['ended_at'], TIME_FMT)
+        if timedelta(0) <= ended - seen <= timedelta(minutes=MAX_SAMPLE_WINDOW):
+            mid = seen + (ended - seen) / 2
+            mids.append(mid.hour * 60 + mid.minute)
+    if not mids:
+        return None
+    return int(median(mids)), len(mids)
+
+
+def next_check_time(now: datetime, estimate: int | None, interval_min: float, fast_min: float) -> datetime:
+    """When to check a block again.
+
+    Args:
+        now: current time.
+        estimate: usual reset time (minutes since midnight) or None.
+        interval_min: normal gap between checks.
+        fast_min: gap inside the window around the estimate.
+
+    Returns:
+        now + interval_min without an estimate. With one: now + fast_min while
+        inside [estimate - WINDOW_BEFORE, estimate + WINDOW_AFTER]; otherwise
+        the earlier of now + interval_min and the start of the next window.
+    """
+    regular = now + timedelta(minutes=interval_min)
+    if estimate is None:
+        return regular
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = midnight + timedelta(minutes=estimate - WINDOW_BEFORE)
+    # Today's window is already over → the next one is tomorrow.
+    if now >= start + timedelta(minutes=WINDOW_BEFORE + WINDOW_AFTER):
+        start += timedelta(days=1)
+    if start <= now:
+        return now + timedelta(minutes=fast_min)
+    return min(regular, start)
+
+
+def _schedule(kind: str) -> datetime:
+    """Next check time for a wait of `kind`, from the settings + the learned estimate."""
+    db = get_database()
+    if kind == 'cf_ban':
+        interval = float(db.get_setting('block_probe_minutes') or '30')
+    else:
+        interval = float(db.get_setting('access_limit_wait_minutes') or '60')
+    est = estimate_reset(db.get_block_events(kind=kind, limit=200))
+    return next_check_time(datetime.now(), est[0] if est else None, interval, FAST_CHECK[kind])
+
+
+def _probe_site() -> bool | None:
+    """Is the book site still showing us the Cloudflare ban page?
+
+    One plain HTTP GET of the home page (no Chrome, a few KB). Logged in
+    request_logs as request_type 'probe'.
+
+    Returns:
+        False = still banned; True = got a page that is NOT the ban page;
+        None = no answer (network error) → unknown, check again later.
+
+    Why "not the ban page" counts as OK even for other statuses: plain
+    `requests` may get a Cloudflare JS challenge ("Just a moment…") although
+    the IP is fine, and that must not keep the queue waiting forever. If the
+    IP is in fact still banned, the next chapter (in Chrome) hits the ban
+    page and the queue simply waits again.
+    """
+    db = get_database()
+    url = TRUYENWIKI['book_domain']
+    try:
+        r = requests.get(url, headers={'User-Agent': get_user_agent()}, timeout=20)
+    except requests.RequestException as e:
+        db.log_request('probe', 'failed', session_type='non_session', url=url, error=str(e))
+        return None
+    info = downloader.detect_site_block(r.text)
+    db.log_request('probe', 'blocked' if info else 'success', session_type='non_session',
+                   url=url, detail=f"HTTP {r.status_code}")
+    if info:
+        db.record_site_block('cf_ban', code=info['code'], ray_id=info['ray_id'], ip=info['ip'])
+        return False
+    return True
+
+
+def _check_wait():
+    """Worker step: if an automatic wait is due, check whether it is over.
+
+    Side effects: may probe the site, write block episodes, resume the
+    queue or move `queue_next_check_at` forward.
+    """
+    db = get_database()
+    kind = db.get_setting('queue_wait_kind') or ''
+    due = db.get_setting('queue_next_check_at') or ''
+    # String comparison works because the format is fixed-width YYYY-MM-DD HH:MM:SS.
+    if not kind or not is_paused() or (due and due > _now()):
+        return
+    if kind == 'quota':
+        _log("Queue: daily-limit wait over - retrying (identities are rotated again)")
+        resume()
+        return
+    ok = _probe_site()
+    if ok:
+        db.end_site_block('cf_ban')
+        _log("Queue: the site answers again - ban over, resuming")
+        resume()
+    else:
+        nxt = _schedule('cf_ban')
+        db.update_setting('queue_next_check_at', nxt.strftime(TIME_FMT))
+        _log(f"Queue: still banned{' (no answer)' if ok is None else ''} - next check {nxt:%H:%M}")
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +533,8 @@ def _outcome(dl) -> tuple:
 
     Returns:
         status: 'done' | 'failed' | 'cancelled' | 'requeue' ('requeue' = put
-        back at the head and pause the queue: ban or every identity limited).
+        back at the head) or 'cf_ban' / 'quota' (put back at the head AND
+        wait for that block to end).
     """
     if _running.get('cancel') or (dl and dl._cancel_flag):
         # Server shutdown cancels the running job too: keep it for after restart.
@@ -339,10 +542,10 @@ def _outcome(dl) -> tuple:
     if dl is None:
         return 'done', 'Nothing new to download'
     if dl._blocked:
-        return 'requeue', f"IP banned by Cloudflare (error {dl._blocked.get('code')})"
+        return 'cf_ban', f"IP banned by Cloudflare (error {dl._blocked.get('code')})"
     if dl._limit_reached:
         # The downloader already tried every identity (guest → accounts) first.
-        return 'requeue', 'Every access identity hit the daily chapter limit'
+        return 'quota', 'Every access identity hit the daily chapter limit'
     msg = f"{dl._success_count} downloaded, {dl._fail_count} failed"
     return ('failed' if dl._fail_count and not dl._success_count else 'done'), msg
 
@@ -375,12 +578,16 @@ def _run_item(item: dict):
     except Exception as e:  # e.g. book deleted, a download already running, scrape failed
         status, message = 'failed', str(e)
     try:
-        if status == 'requeue':
+        if status in ('requeue', 'cf_ban', 'quota'):
             # Back to 'queued' with its old position → stays at the head.
-            # TODO: Phase 4E — a redownload range/count re-runs from its start.
+            # TODO: a redownload range/count re-runs from its start (chapters
+            # already re-downloaded are fetched again); store progress if it matters.
             db.update_queue_item(item['id'], status='queued', started_at=None, message=message)
-            if not _stopping:
-                pause(message)
+            if status != 'requeue' and not _stopping:
+                if status == 'quota':
+                    db.record_site_block('quota')  # (a ban was recorded by the downloader)
+                nxt = _schedule(status)
+                pause(f"{message} - next check {nxt:%H:%M}", wait_kind=status, next_check=nxt)
         else:
             db.update_queue_item(item['id'], status=status, message=message, finished_at=_now())
         _log(f"Queue: #{item['id']} -> {status}: {message}")
@@ -398,6 +605,7 @@ def _loop():
     while True:
         _wake.clear()
         try:
+            _check_wait()  # ends an automatic ban/limit wait when it is over
             item = _take_next()
             if item:
                 _run_item(item)

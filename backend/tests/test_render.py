@@ -305,15 +305,49 @@ def check_queue_outcome():
     assert dq._outcome(dl(0, 4))[0] == 'failed'          # nothing downloaded at all
     assert dq._outcome(None) == ('done', 'Nothing new to download')  # update-full, no news
     assert dq._outcome(dl(cancel=True))[0] == 'cancelled'
-    # Ban / every identity limited → back to the head of the queue (and pause).
-    assert dq._outcome(dl(blocked={'code': '1006'})) == ('requeue', 'IP banned by Cloudflare (error 1006)')
-    assert dq._outcome(dl(2, 0, limit=True))[0] == 'requeue'
+    # Ban / every identity limited → back to the head of the queue + wait for that kind.
+    assert dq._outcome(dl(blocked={'code': '1006'})) == ('cf_ban', 'IP banned by Cloudflare (error 1006)')
+    assert dq._outcome(dl(2, 0, limit=True))[0] == 'quota'
     # Server shutdown cancels the job, but it must survive for after the restart.
     dq._stopping = True
     try:
         assert dq._outcome(dl(cancel=True))[0] == 'requeue'
     finally:
         dq._stopping = False
+
+
+def check_reset_estimate_and_schedule():
+    """download_queue.estimate_reset + next_check_time: learn the reset time, check around it."""
+    from datetime import datetime as dt
+    from app.services.download_queue import estimate_reset, next_check_time
+
+    def ev(seen, ended):
+        """Block episode: last seen blocked at `seen`, working again at `ended` (None = open)."""
+        return {'last_seen_at': seen, 'ended_at': ended}
+
+    assert estimate_reset([]) is None
+    assert estimate_reset([ev('2026-12-01 06:55:00', None)]) is None            # still open
+    # Windows 06:55–07:05, 06:50–07:00, 07:00–07:20 → middles 07:00, 06:55, 07:10 → median 07:00.
+    events = [ev('2026-12-01 06:55:00', '2026-12-01 07:05:00'),
+              ev('2026-12-02 06:50:00', '2026-12-02 07:00:00'),
+              ev('2026-12-03 07:00:00', '2026-12-03 07:20:00'),
+              # Closed only by a download 9 h later: too vague, ignored.
+              ev('2026-12-04 07:00:00', '2026-12-04 16:00:00')]
+    assert estimate_reset(events) == (7 * 60, 3)
+
+    seven = 7 * 60
+    # No estimate → the regular interval.
+    assert next_check_time(dt(2026, 12, 5, 1, 0), None, 30, 5) == dt(2026, 12, 5, 1, 30)
+    # Far before the window (06:30–08:00) → the regular interval.
+    assert next_check_time(dt(2026, 12, 5, 1, 0), seven, 30, 5) == dt(2026, 12, 5, 1, 30)
+    # Window starts sooner than the regular interval → jump to the window start.
+    assert next_check_time(dt(2026, 12, 5, 6, 20), seven, 30, 5) == dt(2026, 12, 5, 6, 30)
+    # Inside the window → fast checks.
+    assert next_check_time(dt(2026, 12, 5, 6, 40), seven, 30, 5) == dt(2026, 12, 5, 6, 45)
+    # Today's window is over → regular interval (tomorrow's window is far away).
+    assert next_check_time(dt(2026, 12, 5, 9, 0), seven, 30, 5) == dt(2026, 12, 5, 9, 30)
+    # Late evening, the window is tomorrow 06:30: a 600-min interval is cut to it.
+    assert next_check_time(dt(2026, 12, 5, 23, 0), seven, 600, 15) == dt(2026, 12, 6, 6, 30)
 
 
 if __name__ == "__main__":

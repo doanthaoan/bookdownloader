@@ -31,7 +31,11 @@ const describeParams = ({ action, params }) => {
  * @param {{onViewBook: (id: number) => void}} props - opens BookDetails
  */
 const QueuePage = ({ onViewBook }) => {
-  const [data, setData] = useState({ paused: false, pause_reason: '', items: [] });
+  const [data, setData] = useState({
+    paused: false, pause_reason: '', wait_kind: '', next_check_at: '',
+    estimates: {}, frequent_bans: false, block_events: [], items: [],
+  });
+  const [showHistory, setShowHistory] = useState(false);
   const [error, setError] = useState('');
 
   // useCallback keeps the same function between renders, so the effect
@@ -64,11 +68,16 @@ const QueuePage = ({ onViewBook }) => {
     }
   };
 
-  const { paused, pause_reason: reason, items } = data;
+  // Destructuring with renaming: `pause_reason: reason` reads data.pause_reason into `reason`.
+  const { paused, pause_reason: reason, wait_kind: waitKind, next_check_at: nextCheck,
+    estimates, frequent_bans: frequentBans, block_events: blockEvents, items } = data;
   const openCount = items.filter(i => i.status === 'queued' || i.status === 'running').length;
   const queuedCount = items.filter(i => i.status === 'queued').length;  // last position (↓ disabled there)
-  // A ban/limit pause sets a reason other than the manual one.
-  const autoPaused = paused && reason && reason !== 'Paused by user';
+  // An automatic wait (Cloudflare ban / daily limit) resumes by itself; a manual pause does not.
+  const autoWait = paused && waitKind;
+  const estimate = waitKind ? estimates?.[waitKind] : null;
+  // "2026-12-05 07:05:00" → "07:05" (the date is obvious for a wait of a few hours).
+  const hhmm = (ts) => (ts ? ts.slice(11, 16) : '');
 
   return (
     <Layout title="Download Queue" subtitle="Chapter downloads run here one book at a time, in this order">
@@ -97,12 +106,29 @@ const QueuePage = ({ onViewBook }) => {
         </button>
       </div>
 
-      {/* Why the queue stopped by itself (Cloudflare ban / daily limit). */}
-      {autoPaused && (
-        <div className="mb-4 p-3 rounded border border-red-200 bg-red-50 text-sm text-red-800">
-          <strong>Queue stopped:</strong> {reason}. The interrupted item is back at the top.
-          Press <em>Resume queue</em> once the site works again.
-          {/* TODO: Phase 4E - automatic resume + estimated reset time here. */}
+      {/* Automatic wait (Cloudflare ban / daily limit): resumes by itself. */}
+      {autoWait && (
+        <div className="mb-4 p-3 rounded border border-red-200 bg-red-50 text-sm text-red-800 space-y-1">
+          <div>
+            <strong>{waitKind === 'cf_ban' ? 'IP banned — waiting:' : 'Daily limit — waiting:'}</strong> {reason}.
+            The interrupted item is back at the top.
+          </div>
+          <div>
+            {waitKind === 'cf_ban'
+              ? `Next check of the site at ${hhmm(nextCheck)}; the queue resumes by itself when the ban is over.`
+              : `Retry at ${hhmm(nextCheck)} (accounts are rotated again).`}
+            {' '}<em>Resume queue</em> retries right now.
+          </div>
+          {estimate && (
+            <div>Usual reset time ≈ <strong>{estimate.time}</strong> (learned from {estimate.samples} episode(s)).</div>
+          )}
+        </div>
+      )}
+      {/* Advice when bans happen often (≥ 2 in 7 days). */}
+      {frequentBans && (
+        <div className="mb-4 p-3 rounded border border-amber-200 bg-amber-50 text-sm text-amber-800">
+          Bans are getting frequent (2+ in the last 7 days): raise the chapter delay in Settings,
+          or add reading breaks (PLAN.md, Phase 4 "Later").
         </div>
       )}
       {error && <div className="mb-4 p-3 rounded bg-red-50 text-red-700 text-sm">Could not load the queue: {error}</div>}
@@ -194,6 +220,46 @@ const QueuePage = ({ onViewBook }) => {
             })}
           </tbody>
         </table>
+      </div>
+
+      {/* Block history (site_block_events): when bans / daily limits started and ended. */}
+      <div className="bg-white rounded-lg shadow mt-4">
+        <button onClick={() => setShowHistory(s => !s)}
+          className="w-full text-left p-4 text-sm font-semibold text-gray-700 flex justify-between">
+          <span>
+            Block history ({blockEvents.length})
+            {estimates?.cf_ban && <span className="font-normal text-gray-500"> — usual ban reset ≈ {estimates.cf_ban.time} ({estimates.cf_ban.samples} sample(s))</span>}
+            {estimates?.quota && <span className="font-normal text-gray-500"> — usual daily-limit reset ≈ {estimates.quota.time} ({estimates.quota.samples})</span>}
+          </span>
+          <span>{showHistory ? '▲' : '▼'}</span>
+        </button>
+        {showHistory && (
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="bg-gray-50 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
+                <th className="p-3">Kind</th>
+                <th className="p-3">Started</th>
+                <th className="p-3" title="The reset happened between these two times">Reset between</th>
+                <th className="p-3">Error / IP</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-200">
+              {blockEvents.length === 0 && (
+                <tr><td colSpan={4} className="p-4 text-center text-gray-400">No bans or daily limits recorded yet.</td></tr>
+              )}
+              {blockEvents.map(e => (
+                <tr key={e.id}>
+                  <td className="p-3">{e.kind === 'cf_ban' ? 'IP ban' : 'Daily limit'}</td>
+                  <td className="p-3 text-gray-600">{e.started_at}</td>
+                  <td className="p-3 text-gray-600">
+                    {e.ended_at ? `${e.last_seen_at} → ${e.ended_at}` : <span className="text-red-600">still on (last seen {e.last_seen_at})</span>}
+                  </td>
+                  <td className="p-3 text-gray-500">{[e.code, e.ip].filter(Boolean).join(' / ') || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </Layout>
   );

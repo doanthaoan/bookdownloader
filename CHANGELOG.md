@@ -12,6 +12,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [1.15.0] — 2026-12-05
+
+### Added
+
+- **The download queue resumes by itself after a ban or the daily limit** (Phase 4E).
+  - **Cloudflare IP ban:** the queue waits and checks the site with one small request (no Chrome), every 30 min by default (new setting `block_probe_minutes`). It resumes on its own once the ban page is gone.
+  - **Every account at the daily limit** (accounts are still rotated first): the queue retries after `access_limit_wait_minutes`.
+  - The wait survives a server restart. Resume queue retries immediately; Pause turns it into a normal manual pause.
+- **Learns the reset time.** Every ban/limit episode is logged with the window in which it ended. The queue estimates the usual reset time of day and checks every 5 min around it (15 min for the daily limit), so the logged windows get narrow.
+- **Queue page:**
+  - A red "waiting" banner shows the reason, the next check time and "usual reset ≈ HH:MM".
+  - A collapsible **Block history** lists each episode.
+  - An amber advice banner appears after 2+ bans in 7 days (raise the delay / add reading breaks).
+- Request log type `probe` (Statistics) for the ban checks.
+
 ## [1.14.1] — 2026-12-05
 
 ### Changed

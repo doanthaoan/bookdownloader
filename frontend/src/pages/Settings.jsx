@@ -651,8 +651,12 @@ const Settings = () => {
               <p className="text-xs text-gray-400">When every identity has hit the access limit.</p>
             </div>
             <SettingRow layout="card" settingKey="access_limit_wait_minutes" type="number" min="1"
-              description="Minutes to wait before retrying (wait mode)."
+              description="Minutes to wait before retrying (wait mode). Also the download queue's retry gap after every identity hit the daily limit."
               value={getSetting('access_limit_wait_minutes') || '60'} onSave={handleSettingChange} />
+            {/* Download queue, Phase 4E: how often a Cloudflare ban is re-checked (download_queue._schedule). */}
+            <SettingRow layout="card" settingKey="block_probe_minutes" type="number" min="1"
+              description="Download queue: minutes between checks while the IP is banned (every 5 min around the learned reset time)."
+              value={getSetting('block_probe_minutes') || '30'} onSave={handleSettingChange} />
             {LIMIT_KEYS.map(key => (
               <SettingRow key={key} layout="card" settingKey={key} type="number" min="0"
                 description={dbDescription(key)}

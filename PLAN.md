@@ -124,7 +124,7 @@ Every step below leaves the app runnable. Ship each sub-phase separately (`ship`
 - [x] **S** `cancel-download` also cancels the book's queued item.
 - [x] **S** Shutdown: `download_queue.stop()` then `cancel_all_downloads()`; the running item goes back to `queued` and resumes after the restart.
 - [x] Check: `tests/test_render.py::check_queue_outcome`, and a worker smoke test with fake downloads (order, duplicate refused, move/cancel, ban → requeue + pause → resume, retry).
-- [ ] **Check on the real app** (owner): queue 2–3 books from Book Details, then watch `GET http://127.0.0.1:8000/api/queue/` (or the console's `Queue: ...` lines) → they run one after another. Until 4C, the Book Details page only shows the running book; a queued book shows nothing yet (cancel it via `POST /api/queue/{id}/cancel` or `/docs`).
+- [x] **Check on the real app** (owner): queue 2–3 books from Book Details, then watch `GET http://127.0.0.1:8000/api/queue/` (or the console's `Queue: ...` lines) → they run one after another. Until 4C, the Book Details page only shows the running book; a queued book shows nothing yet (cancel it via `POST /api/queue/{id}/cancel` or `/docs`).
 
 ### 4C — Queue UI — M — ✅ v1.14.0
 - [x] **M** New `pages/QueuePage.jsx` + "Queue" nav entry: running → queued (with #) → recently finished; book title → Book Details; action + params ("Re-download chapters 10–50"); status badge; live chapter progress / identity / limit wait of the running item (from `GET /api/queue`); message + time for the others. Row actions: Top, ↑, ↓, Cancel (queued/running), Retry, Remove (finished). Header: Running/Paused, Pause/Resume, Clear finished. A red banner with the reason when the queue stopped itself (ban / daily limit). Polls every `POLL_MS` while the page is open.
@@ -132,7 +132,7 @@ Every step below leaves the app runnable. Ship each sub-phase separately (`ship`
 - [x] **S** BookList: "Queued #n" / "Downloading" badge next to the status; the ⬇ button is hidden for those books. One `GET /api/queue` per load, re-polled only while the queue has open items.
 - [x] **S** Updates page: "Queue Update & Download" per row and "Queue all (n) for Update & Download" (sequential requests, keeps the list order; already-queued books are reported).
 - Shared in `constants.js`: `queueStatusColors`, `QUEUE_ACTION_LABELS`, `queueBadgeText()`.
-- [ ] **Check on the real app** (owner): queue 2–3 books (Book Details / BookList ⬇ / Updates "Queue all") → the Queue page shows them in order, the running one with live progress; Top/↑/↓ reorder; Cancel on a queued one → `cancelled`; Book Details of a queued book → "In the download queue: #n" + "Remove from Queue".
+- [x] **Check on the real app** (owner): queue 2–3 books (Book Details / BookList ⬇ / Updates "Queue all") → the Queue page shows them in order, the running one with live progress; Top/↑/↓ reorder; Cancel on a queued one → `cancelled`; Book Details of a queued book → "In the download queue: #n" + "Remove from Queue".
 
 ### 4D — Simple chapter delay + human jitter — S — ✅ v1.14.1
 Measured before the change (last 3,000 chapters in `request_logs`): the real gap between two chapter requests was **6–11 s, median 8 s** (setting 4–6 s + a hidden extra 2–4 s pause + ~0.5 s load/save). That is the rate known to be safe.
@@ -140,17 +140,18 @@ Measured before the change (last 3,000 chapters in `request_logs`): the real gap
 - [x] **S** One-time migration: saved delay exactly 4 / 6 → 6 / 10 (= old setting + removed pause, same real rate). Values you chose yourself are left alone. Settings hint: "Seconds between two chapter requests".
 - [x] **S** Jitter, not tied to the chapter delay: book info `sleep(3)` → `uniform(2, 5)`; `uniform(1.5, 4)` before each pagination click.
 - Decided against: the slot pacer (Lock + next-allowed time). With one book at a time it adds little over the plain sleep and is harder to read. Build it only if parallel downloads come back (see "Later" below).
-- [ ] **Check on the real app** (owner): after a day of downloading, the request-log gaps should still have a median of ~8 s (ask Claude to measure, same query as above).
+- [x] **Check on the real app** (owner): after a day of downloading, the request-log gaps should still have a median of ~8 s (ask Claude to measure, same query as above).
 
-### 4E — Auto-resume after a ban / quota + learn the reset moment — M
-- [ ] **M** Worker: when a job ends with `SiteBlockedError`, the item goes back to `queued` at the head, the queue state becomes `blocked`, and the worker sleeps until the next probe.
-- [ ] **S** Probe = one plain `requests.get(book_domain)` (already a dependency, no Chrome, one tiny request). Banned = HTTP 403 + CF error markers (`detect_site_block`). Each failed probe updates `last_seen_at` (`db.record_site_block`); the first OK probe sets `ended_at` (`db.end_site_block`) and resumes the queue.
-- [ ] **S** Probe schedule: every `block_probe_minutes` (setting, default 30). Once ≥ 1 ended event exists, sleep until the estimated reset − 30 min, then probe every 5 min in that window (sharpens the estimate). The real reset lies between `last_seen_at` and `ended_at`.
-- [ ] **S** Quota in queue mode: the existing identity rotation ALWAYS runs first (guest → primary → extra accounts, `_next_identity`, unchanged). Only when every identity hit "Đã hết lượt truy cập" (`_limit_reached`) does the queue stop: the next book would hit the same quota → treat it the same way (item back to the head, kind `quota`, wait `access_limit_wait_minutes` or the learned quota reset, then retry). Same `site_block_events` log.
-- [ ] **S** Estimate: `estimate_reset(events)` (pure function) = typical time-of-day of the reset window, e.g. the median of the midpoints between `last_seen_at` and `ended_at`; None with no data. Add a test with sample events.
-- [ ] **S** UI: block-history table (start, reset window, duration, code) + "Estimated reset ≈ 07:00 (n samples)" on the Queue page (or Statistics).
-- [ ] **S** Frequent-ban advice: when `site_block_events` has ≥ 2 `cf_ban` episodes in the last 7 days, the Queue banner adds "Bans are getting frequent: raise the chapter delay (Settings) or enable reading breaks".
-- Check: simulate with a fake `detect_site_block` hit → the queue pauses, probes, resumes; the test for `estimate_reset` passes.
+### 4E — Auto-resume after a ban / quota + learn the reset moment — M — ✅ v1.15.0
+- [x] **M** Worker: a job stopped by a Cloudflare ban (`cf_ban`) or by every identity at the daily limit (`quota`; the identity rotation always runs first) → item back to the head, queue in an **automatic wait** (settings `queue_wait_kind`, `queue_next_check_at`; survives a restart). A manual Pause/Resume ends it.
+- [x] **S** Probe (`_probe_site`): one plain `requests.get(book_domain)`, logged as request type `probe`. The ban page → still banned (`record_site_block` refreshes `last_seen_at`); any other answer → ban over (`end_site_block`, resume). A network error → unknown, check later. A CF JS challenge ≠ ban, so it can never strand the queue; if the IP is still banned, the next chapter hits the ban page and the queue waits again.
+- [x] **S** Schedule (`next_check_time`, pure): every `block_probe_minutes` (default 30, in Settings) for bans / `access_limit_wait_minutes` (default 60) for quota; inside the window [estimate − 30 min, estimate + 60 min] every 5 min (ban) / 15 min (quota); a long interval is cut to the next window start.
+- [x] **S** Quota: no cheap probe exists, so when due the queue just resumes and the job retries (rotation again). A `quota` episode is recorded by the worker and closed by the downloader's next successful chapter (which also closes a ban opened by a manual download).
+- [x] **S** `estimate_reset(events)` (pure): median time-of-day of the middle of [`last_seen_at`, `ended_at`], only from episodes whose window ≤ 2 h (vague ones are ignored). `ponytail:` resets around midnight would need a circular mean.
+- [x] **S** Queue page: red banner for the automatic wait (reason, next check time, "usual reset ≈ HH:MM (n episodes)"); collapsible block history (kind, started, reset window, code/IP).
+- [x] **S** Frequent-ban advice: ≥ 2 `cf_ban` episodes in 7 days → amber banner "raise the chapter delay or add reading breaks".
+- [x] Check: `tests/test_render.py::check_reset_estimate_and_schedule`; a smoke test on a scratch DB with fake downloads/probe (ban → still banned → rescheduled → over → resume; quota → retry → done); one real probe of the site (HTTP 200 → not banned).
+- [ ] **Check on the real app** (owner, at the next real ban or daily limit): the Queue page shows the red "waiting" banner with a next-check time; the console prints `Queue: still banned - next check HH:MM` at each check; after the reset the queue resumes by itself; the block history gets a row with a reset window of ≤ 5–30 min. After a few episodes, "usual reset ≈ …" appears.
 
 Later — only when needed:
 - [ ] **S** **Reading breaks** — when bans become frequent (4E advice): every random 15–30 chapters, one long pause of 30–90 s, in the plain `_process_batch` loop (a counter + one sleep; setting, default off).

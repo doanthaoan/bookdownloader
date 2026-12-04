@@ -345,7 +345,7 @@ class TruyenWikiDownloader:
         self._limit_reached = False   # True once every identity is used up and we stop
         self._waiting_until = None    # epoch seconds while waiting for the quota to reset
         # detect_site_block() info once Cloudflare banned the IP (job stops), else None.
-        # TODO: Phase 4E — the queue reads this to wait for the ban to end and resume.
+        # The queue (download_queue._outcome) reads it to wait for the ban to end and resume.
         self._blocked = None
         # False until the first successful chapter of this job closed any open
         # ban record (see _process_batch), so it is done once, not per chapter.
@@ -739,10 +739,13 @@ class TruyenWikiDownloader:
                     self._success_count += 1
                     print(f"{Fore.GREEN}Success: {Fore.WHITE}{title} ({index}/{len(chapters)})")
                     if not self._ban_end_checked:
-                        # A chapter loaded → any recorded ban is over. ended_at
-                        # is only an upper bound of the real reset moment
-                        # (TODO: Phase 4E probes the site to narrow it down).
+                        # A chapter loaded → any recorded ban / daily-limit
+                        # episode is over. Usually the queue's probe already
+                        # closed a ban (download_queue); this is the fallback
+                        # for downloads started by hand, and it is what closes
+                        # a 'quota' episode (no cheap probe exists for that).
                         self.db.end_site_block('cf_ban')
+                        self.db.end_site_block('quota')
                         self._ban_end_checked = True
                 except SiteBlockedError as e:
                     # Per-IP ban: other identities would be banned too, so no
